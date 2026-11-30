@@ -3,13 +3,12 @@ import { Badge, Button, Card } from '../components/ui'
 import { IconMonitor, IconMoon, IconSun } from '../components/icons'
 import { useTheme, type ThemeMode } from '../lib/theme'
 import { useStore } from '../lib/store'
-import * as api from '../lib/api'
+import * as api from '../lib/services'
 import type { HealthInfo } from '../types'
 
 export function Settings() {
   const { mode, setMode } = useTheme()
-  const { summary, holdings, trades, settings, saveSettings, refresh, source } =
-    useStore()
+  const { summary, holdings, trades, settings, saveSettings, refresh } = useStore()
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(
@@ -22,7 +21,7 @@ export function Settings() {
       .getHealth()
       .then(setHealth)
       .catch(() => setHealth(null))
-  }, [source])
+  }, [holdings.length, trades.length])
 
   async function run(key: string, fn: () => Promise<void>) {
     setBusy(key)
@@ -206,7 +205,7 @@ export function Settings() {
       </Card>
 
       {/* 数据管理 */}
-      <Card title="数据管理" subtitle="本地 JSON 文件">
+      <Card title="数据管理" subtitle="全部保存在本机，不经过任何服务器">
         <div className="space-y-3">
           <div className="grid grid-cols-3 gap-3">
             <Stat label="基金" value={`${holdings.length}`} />
@@ -214,13 +213,13 @@ export function Settings() {
             <Stat label="隐性成本" value={`¥${summary.hiddenCost.toFixed(0)}`} />
           </div>
           <div className="rounded-lg border border-border bg-surface-2 px-3 py-2.5">
-            <div className="text-[12px] font-medium">数据文件位置</div>
-            <code className="num mt-1 block text-[11px] break-all text-text-muted">
-              {health ? `${health.dataDir}/{funds,trades,settings}.json` : '后端未连接'}
+            <div className="text-[12px] font-medium">数据存放位置</div>
+            <code className="mt-1 block text-[11px] break-all text-text-muted">
+              {health ? health.storage : '读取中…'}
             </code>
             {health && (
-              <div className="num mt-1 text-[11px] text-text-muted">
-                缓存目录 {health.cacheDir} · 后端版本 v{health.version}
+              <div className="mt-1 text-[11px] text-text-muted">
+                运行环境 {health.platform} · 版本 v{health.version}
               </div>
             )}
           </div>
@@ -228,21 +227,21 @@ export function Settings() {
             <Button
               variant="default"
               onClick={() => void handleExport()}
-              disabled={busy === 'export' || source === 'mock'}
+              disabled={busy === 'export'}
             >
               {busy === 'export' ? '导出中…' : '导出数据 (JSON)'}
             </Button>
             <Button
               variant="default"
               onClick={() => fileRef.current?.click()}
-              disabled={busy === 'import' || source === 'mock'}
+              disabled={busy === 'import'}
             >
               {busy === 'import' ? '导入中…' : '导入数据'}
             </Button>
             <Button
               variant="danger"
               onClick={handleClear}
-              disabled={busy === 'clear' || source === 'mock'}
+              disabled={busy === 'clear'}
             >
               {busy === 'clear' ? '清空中…' : '清空所有数据'}
             </Button>

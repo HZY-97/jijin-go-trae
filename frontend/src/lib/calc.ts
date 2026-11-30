@@ -216,6 +216,7 @@ export function deriveHolding(
   estimateTime: string | null,
   tPairs: TPair[] = [],
   asOf: string = today(),
+  dayChangePct: number | null = null,
 ): Holding {
   const mine = trades
     .filter((t) => t.fundCode === fund.code)
@@ -295,6 +296,7 @@ export function deriveHolding(
     daysToNextTier: next?.inDays ?? null,
     tCount: myPairs.length,
     tNetProfit: round2(myPairs.reduce((s, p) => s + p.netProfit, 0)),
+    ...(dayChangePct !== null ? { dayChangePct } : {}),
   }
 }
 
@@ -317,11 +319,12 @@ export function summarize(holdings: Holding[]): PortfolioSummary {
     0,
   )
 
-  // 当日盈亏：按估算涨跌幅折算
+  // 当日盈亏：优先用盘中估算涨跌幅，没有则用已公布净值的日涨跌幅
   let dayProfit = 0
   for (const h of holdings) {
-    if (h.estimateChange === null) continue
-    dayProfit += (h.marketValue * h.estimateChange) / 100
+    const change = h.estimateChange ?? h.dayChangePct ?? null
+    if (change === null) continue
+    dayProfit += (h.marketValue * change) / 100
   }
 
   const tCount = holdings.reduce((s, h) => s + h.tCount, 0)

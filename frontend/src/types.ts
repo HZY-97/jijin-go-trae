@@ -146,9 +146,7 @@ export interface MarketSnapshot {
   updatedAt: string
 }
 
-/* ============================================================
-   后端接口返回结构
-   ============================================================ */
+/** 服务层返回结构（原 HTTP 接口，现全部本地执行） */
 
 /** 组合汇总 */
 export interface PortfolioSummary {
@@ -199,7 +197,7 @@ export interface ApiMeta {
   }[]
 }
 
-/** GET /api/portfolio 的完整响应 */
+/** services.getPortfolio() 的完整返回 */
 export interface PortfolioResponse {
   asOf: string
   holdings: Holding[]
@@ -220,13 +218,17 @@ export interface AppSettings {
   remindPendingT: boolean
 }
 
-/** GET /api/health */
+/** 运行环境 */
+export type Platform = 'web' | 'tauri' | 'android' | 'ios' | 'node'
+
+/** getHealth() */
 export interface HealthInfo {
   status: string
   version: string
   asOf: string
-  dataDir: string
-  cacheDir: string
+  platform: Platform
+  /** 数据存储位置说明 */
+  storage: string
   funds: number
   trades: number
 }

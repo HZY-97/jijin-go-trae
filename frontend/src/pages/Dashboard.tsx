@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { Chart, axisStyle } from '../components/Chart'
 import { Badge, Card, ChangeText, StatTile } from '../components/ui'
 import { IconAlert, IconClock, IconSwap } from '../components/icons'
-import { mockIndexSeries } from '../data/mock'
+import { mockIndexSeries } from '../data/mockSeries'
 import { money, pct, shortDate } from '../lib/format'
 import { useStore } from '../lib/store'
 

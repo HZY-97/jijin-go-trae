@@ -8,15 +8,9 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import {
-  MOCK_FEES,
-  MOCK_FUNDS,
-  MOCK_MARKET,
-  MOCK_NAV,
-  MOCK_TRADES,
-} from '../data/mock'
-import { deriveHolding, pairTrades, summarize } from './calc'
-import * as api from './api'
+import { seedIfEmpty, refreshFeesFromSource } from '../data/seed'
+import { summarize } from './calc'
+import * as services from './services'
 import type {
   ApiMeta,
   AppSettings,
@@ -28,7 +22,6 @@ import type {
   Trade,
 } from '../types'
 
-export type DataSource = 'api' | 'mock'
 export type StoreStatus = 'loading' | 'ready' | 'error'
 
 interface StoreData {
@@ -43,14 +36,12 @@ interface StoreData {
 
 interface StoreValue extends StoreData {
   status: StoreStatus
-  /** 数据来自后端还是本地演示数据 */
-  source: DataSource
   meta: ApiMeta | null
   error: string | null
   settings: AppSettings
-  /** 重新拉取后端数据 */
-  refresh: () => Promise<void>
-  /** 保存设置（写后端并立即生效） */
+  /** 重新拉取行情并重算 */
+  refresh: (options?: { force?: boolean }) => Promise<void>
+  /** 保存设置并立即生效 */
   saveSettings: (patch: Partial<AppSettings>) => Promise<void>
 }
 
@@ -64,128 +55,100 @@ const DEFAULT_SETTINGS: AppSettings = {
   remindPendingT: true,
 }
 
-/* ============================================================
-   兜底：用本地 mock 数据现算一遍，保证后端离线时页面不白屏
-   ============================================================ */
-
-function buildMockData(pairMaxGapDays: number): StoreData {
-  const { pairs } = pairTrades(MOCK_TRADES, { maxGapDays: pairMaxGapDays })
-
-  const holdings = MOCK_FUNDS.map((fund) => {
-    const fee = MOCK_FEES[fund.code]
-    const n = MOCK_NAV[fund.code]
-    return deriveHolding(
-      fund,
-      fee,
-      MOCK_TRADES,
-      n.nav,
-      n.navDate,
-      n.estNav,
-      n.estChange,
-      n.estTime,
-      pairs,
-    )
-  }).filter((h) => h.shares > 0)
-
-  // 隐性成本按日累计（简化为按日线性计提的演示曲线）
-  const dailyHold = holdings.reduce((s, h) => s + h.holdFeeAccrued, 0)
-  const totalHidden = holdings.reduce((s, h) => s + h.hiddenCost, 0)
-  const oneOff = totalHidden - dailyHold
-
-  const costCurve: { date: string; value: number }[] = []
-  const start = new Date()
-  start.setDate(start.getDate() - 60)
-  for (let i = 0; i <= 60; i++) {
-    const d = new Date(start)
-    d.setDate(start.getDate() + i)
-    const p = (n: number) => String(n).padStart(2, '0')
-    const ratio = i / 60
-    costCurve.push({
-      date: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`,
-      value: Number((oneOff * Math.min(1, ratio * 3) + dailyHold * ratio).toFixed(2)),
-    })
-  }
-
-  const funds: FundRecord[] = MOCK_FUNDS.map((fund) => ({
-    fund,
-    fee: MOCK_FEES[fund.code],
-    feeSource: 'mock',
-    updatedAt: '',
-  }))
-
-  return {
-    holdings,
-    trades: MOCK_TRADES,
-    pairs,
-    market: MOCK_MARKET,
-    summary: summarize(holdings),
-    costCurve,
-    funds,
-  }
+const EMPTY_DATA: StoreData = {
+  holdings: [],
+  trades: [],
+  pairs: [],
+  market: { indices: [], updatedAt: '' },
+  summary: summarize([]),
+  costCurve: [],
+  funds: [],
 }
 
-/* ============================================================
-   StoreProvider
-   ============================================================ */
-
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [data, setData] = useState<StoreData>(() =>
-    buildMockData(DEFAULT_SETTINGS.pairMaxGapDays),
-  )
+  const [data, setData] = useState<StoreData>(EMPTY_DATA)
   const [status, setStatus] = useState<StoreStatus>('loading')
-  const [source, setSource] = useState<DataSource>('mock')
   const [meta, setMeta] = useState<ApiMeta | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
 
   const inflight = useRef(false)
+  const firstLoad = useRef(true)
 
-  const load = useCallback(async () => {
-    if (inflight.current) return
-    inflight.current = true
-    setStatus('loading')
-    try {
-      const [portfolio, funds, s] = await Promise.all([
-        api.getPortfolio(),
-        api.listFunds(),
-        api.getSettings(),
-      ])
-      setData({
-        holdings: portfolio.holdings,
-        trades: portfolio.trades,
-        pairs: portfolio.pairs,
-        market: portfolio.market,
-        summary: portfolio.summary,
-        costCurve: portfolio.costCurve,
-        funds,
-      })
-      setMeta(portfolio.meta)
-      setSettings(s)
-      setSource('api')
-      setError(null)
-      setStatus('ready')
-    } catch (err) {
-      setData(buildMockData(DEFAULT_SETTINGS.pairMaxGapDays))
-      setMeta(null)
-      setSource('mock')
-      setError(err instanceof Error ? err.message : '后端不可用')
-      setStatus('error')
-    } finally {
-      inflight.current = false
-    }
-  }, [])
+  const load = useCallback(
+    async (force = false) => {
+      if (inflight.current) return
+      inflight.current = true
+      // 后台刷新时保持 ready，避免页面每次拉行情都闪一次加载态
+      if (firstLoad.current) setStatus('loading')
+      try {
+        await seedIfEmpty()
+        const s = await services.getSettings()
+        const [portfolio, funds] = await Promise.all([
+          services.getPortfolio({ refresh: force }),
+          services.listFunds(),
+        ])
+        setData({
+          holdings: portfolio.holdings,
+          trades: portfolio.trades,
+          pairs: portfolio.pairs,
+          market: portfolio.market,
+          summary: portfolio.summary,
+          costCurve: portfolio.costCurve,
+          funds,
+        })
+        setMeta(portfolio.meta)
+        setSettings(s)
+        setError(null)
+        setStatus('ready')
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '本地数据加载失败')
+        setStatus('error')
+      } finally {
+        inflight.current = false
+        firstLoad.current = false
+      }
+    },
+    [],
+  )
+
+  // 首次加载后，后台把种子费率换成天天基金的真实费率
+  useEffect(() => {
+    void (async () => {
+      try {
+        await seedIfEmpty()
+        const changed = await refreshFeesFromSource()
+        if (changed) await load()
+      } catch {
+        /* 费率刷新失败保留种子值，不影响使用 */
+      }
+    })()
+  }, [load])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  // 自动刷新
+  useEffect(() => {
+    if (!settings.autoRefresh || status !== 'ready') return
+    const timer = setInterval(() => void load(), settings.refreshSeconds * 1000)
+    return () => clearInterval(timer)
+  }, [settings.autoRefresh, settings.refreshSeconds, status, load])
+
+  const refresh = useCallback(
+    async (options?: { force?: boolean }) => {
+      await load(options?.force ?? false)
+    },
+    [load],
+  )
 
   const saveSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
       const next = { ...settings, ...patch }
       setSettings(next)
       try {
-        const saved = await api.putSettings(patch)
-        setSettings(saved)
+        setSettings(await services.putSettings(patch))
       } catch (err) {
         setError(err instanceof Error ? err.message : '设置保存失败')
       }
@@ -198,14 +161,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     () => ({
       ...data,
       status,
-      source,
       meta,
       error,
       settings,
-      refresh: load,
+      refresh,
       saveSettings,
     }),
-    [data, status, source, meta, error, settings, load, saveSettings],
+    [data, status, meta, error, settings, refresh, saveSettings],
   )
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>

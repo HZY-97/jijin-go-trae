@@ -5,7 +5,7 @@ import { Badge, Button, Card, ChangeText, StatTile } from '../components/ui'
 import { IconAlert, IconArrowLeft, IconClock, IconSwap } from '../components/icons'
 import { money, pct, shortDate } from '../lib/format'
 import { useFundDetail } from '../lib/store'
-import * as api from '../lib/api'
+import * as api from '../lib/services'
 import type { NavPoint } from '../types'
 import { FundFormModal } from './FundForm'
 

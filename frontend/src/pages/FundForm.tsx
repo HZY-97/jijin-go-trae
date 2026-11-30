@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Button } from '../components/ui'
 import { IconPlus, IconSearch, IconTrash } from '../components/icons'
-import * as api from '../lib/api'
+import * as api from '../lib/services'
 import { useStore } from '../lib/store'
 import type { RedeemTier } from '../types'
 
@@ -9,8 +9,8 @@ import type { RedeemTier } from '../types'
  * 添加 / 编辑基金的费率配置表单。
  * 这是整个应用的核心输入：隐性成本核算完全依赖这里填写的费率。
  *
- * 费率支持一键从天天基金抓取（GET /api/funds/{code}/fee/auto），
- * 保存后写入后端 JSON 账本（POST /api/funds 新增，PUT /api/funds/{code} 改费率）。
+ * 费率支持一键从天天基金抓取（services.getAutoFee），
+ * 保存后写入本地账本（services.upsertFund 新增，services.updateFee 改费率）。
  */
 
 interface FormState {
@@ -50,7 +50,7 @@ export function FundFormModal({
   onClose: () => void
   editingCode?: string
 }) {
-  const { funds, refresh, source } = useStore()
+  const { funds, refresh } = useStore()
   const [form, setForm] = useState<FormState>(emptyForm)
   const [fetching, setFetching] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -246,7 +246,7 @@ export function FundFormModal({
               <Button
                 variant="default"
                 onClick={() => void autoFetch()}
-                disabled={fetching || source === 'mock'}
+                disabled={fetching}
                 className="shrink-0"
               >
                 <IconSearch width={14} height={14} />
@@ -411,7 +411,7 @@ export function FundFormModal({
             <Button
               variant="primary"
               onClick={() => void save()}
-              disabled={saving || source === 'mock'}
+              disabled={saving}
             >
               {saving ? '保存中…' : '保存'}
             </Button>

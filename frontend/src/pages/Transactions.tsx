@@ -4,14 +4,14 @@ import { Badge, Button, Card, ChangeText, EmptyState } from '../components/ui'
 import { IconFilter, IconPlus, IconSwap, IconTrash } from '../components/icons'
 import { money, pct, relativeDay } from '../lib/format'
 import { useStore } from '../lib/store'
-import * as api from '../lib/api'
+import * as api from '../lib/services'
 import type { Trade } from '../types'
 import { TradeFormModal } from './TradeForm'
 
 type Filter = 'all' | 'buy' | 'sell' | 't'
 
 export function Transactions() {
-  const { trades, pairs, holdings, refresh, source } = useStore()
+  const { trades, pairs, holdings, refresh } = useStore()
   const [filter, setFilter] = useState<Filter>('all')
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Trade | null>(null)
@@ -198,14 +198,14 @@ export function Transactions() {
                         <div className="flex items-center justify-end gap-1">
                           <button
                             onClick={() => openEdit(t)}
-                            disabled={source === 'mock' || busyId === t.id}
+                            disabled={busyId === t.id}
                             className="rounded-md px-2 py-1 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-2 hover:text-text disabled:opacity-40"
                           >
                             编辑
                           </button>
                           <button
                             onClick={() => void remove(t)}
-                            disabled={source === 'mock' || busyId === t.id}
+                            disabled={busyId === t.id}
                             aria-label="删除流水"
                             className="flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-up-soft hover:text-up disabled:opacity-40"
                           >
@@ -263,14 +263,14 @@ export function Transactions() {
                 <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-2">
                   <button
                     onClick={() => openEdit(t)}
-                    disabled={source === 'mock' || busyId === t.id}
+                    disabled={busyId === t.id}
                     className="rounded-md px-2 py-1 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-2 hover:text-text disabled:opacity-40"
                   >
                     编辑
                   </button>
                   <button
                     onClick={() => void remove(t)}
-                    disabled={source === 'mock' || busyId === t.id}
+                    disabled={busyId === t.id}
                     className="flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-up-soft hover:text-up disabled:opacity-40"
                     aria-label="删除流水"
                   >

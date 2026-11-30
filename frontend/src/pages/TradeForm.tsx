@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '../components/ui'
 import { daysBetween, matchRedeemTier, today } from '../lib/calc'
-import * as api from '../lib/api'
+import * as api from '../lib/services'
 import { useStore } from '../lib/store'
 import type { Trade } from '../types'
 
 /**
  * 记一笔 / 编辑流水的表单。
  * 金额与费率可以自动推导（份额 × 净值、按费率档案匹配赎回档位），
- * 后端也会在缺省时用同样的规则补全。
+ * 服务层（services.createTrade）在缺省时也会用同样的规则补全。
  */
 
 interface FormState {
@@ -44,7 +44,7 @@ export function TradeFormModal({
   onClose: () => void
   editingTrade?: Trade | null
 }) {
-  const { funds, trades, refresh, source } = useStore()
+  const { funds, trades, refresh } = useStore()
   const [form, setForm] = useState<FormState>(emptyForm)
   const [amountTouched, setAmountTouched] = useState(false)
   const [feeTouched, setFeeTouched] = useState(false)
@@ -324,11 +324,6 @@ export function TradeFormModal({
           {error && (
             <div className="rounded-lg border border-up/30 bg-up-soft px-3 py-2 text-[12px] text-up">
               {error}
-            </div>
-          )}
-          {source === 'mock' && (
-            <div className="rounded-lg border border-warn/30 bg-warn-soft px-3 py-2 text-[12px] text-warn">
-              后端未连接，当前无法保存。启动后端服务后再试。
             </div>
           )}
         </div>

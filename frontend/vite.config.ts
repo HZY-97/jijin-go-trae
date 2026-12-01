@@ -1,10 +1,7 @@
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
-
-const USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/126.0 Safari/537.36'
+import { handleExtProxy } from './ext-proxy.mjs'
 
 /**
  * 开发期外部接口代理：GET /ext?url=<encoded>&headers via x-ext-headers
@@ -16,39 +13,7 @@ function extProxy(): Plugin {
     name: 'jijin-ext-proxy',
     configureServer(server) {
       server.middlewares.use('/ext', (req, res) => {
-        const target = new URL(req.url ?? '', 'http://localhost').searchParams.get('url')
-        if (!target || !/^https?:\/\//.test(target)) {
-          res.statusCode = 400
-          res.end('missing url')
-          return
-        }
-
-        let headers: Record<string, string> = { 'User-Agent': USER_AGENT }
-        const raw = req.headers['x-ext-headers']
-        if (raw) {
-          try {
-            headers = { ...headers, ...JSON.parse(Array.isArray(raw) ? raw[0] : raw) }
-          } catch {
-            /* 自定义头格式不对就只带 UA */
-          }
-        }
-
-        void (async () => {
-          try {
-            const upstream = await fetch(target, { headers, signal: AbortSignal.timeout(20000) })
-            res.statusCode = upstream.status
-            upstream.headers.forEach((value, key) => {
-              if (!['content-encoding', 'transfer-encoding', 'content-length'].includes(key.toLowerCase())) {
-                res.setHeader(key, value)
-              }
-            })
-            res.end(Buffer.from(await upstream.arrayBuffer()))
-          } catch (err) {
-            res.statusCode = 502
-            const cause = err instanceof Error && err.cause instanceof Error ? `: ${err.cause.message}` : ''
-            res.end(err instanceof Error ? `${err.message}${cause}` : String(err))
-          }
-        })()
+        void handleExtProxy(req, res)
       })
     },
   }

@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "start": "node server.mjs",
     "smoke": "tsx scripts/smoke.ts",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build",

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f6df6"/>
+      <stop offset="1" stop-color="#1b3f9c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <!-- 折线走势 -->
+  <polyline points="160,700 320,560 440,640 600,420 720,480 880,260" fill="none" stroke="#ffffff" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 做 T 的两个箭头：高抛 / 低吸 -->
+  <circle cx="600" cy="420" r="46" fill="#ff6b6b" stroke="#ffffff" stroke-width="18"/>
+  <circle cx="720" cy="480" r="46" fill="#2ed573" stroke="#ffffff" stroke-width="18"/>
+</svg>

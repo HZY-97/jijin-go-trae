@@ -28,3 +28,7 @@ lerna-debug.log*
 # 其他
 install/
 .zcode/
+
+# 本地数据与截图
+data/
+.screenshots/

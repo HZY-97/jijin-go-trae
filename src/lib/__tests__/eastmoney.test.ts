@@ -457,9 +457,9 @@ describe('fetchFeeProfile', () => {
 })
 
 describe('TTL 常量', () => {
-  it('分层合理', () => {
-    expect(em.TTL_QUOTE).toBe(600)
-    expect(em.TTL_NAV_HISTORY).toBe(6 * 3600)
-    expect(em.TTL_FEE).toBe(7 * 24 * 3600)
+  it('分层合理（单位毫秒）', () => {
+    expect(em.TTL_QUOTE).toBe(10 * 60 * 1000)
+    expect(em.TTL_NAV_HISTORY).toBe(6 * 3600 * 1000)
+    expect(em.TTL_FEE).toBe(7 * 24 * 3600 * 1000)
   })
 })

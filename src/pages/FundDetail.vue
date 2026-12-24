@@ -138,12 +138,12 @@ const pendingCount = computed(() => fundTrades.value.filter((t) => t.pending).le
 
 /**
  * 成本变化曲线的点：每笔操作之后那一刻的持仓成本，末尾补一个「今天」端点 ——
- * 持有费按日计提，最后一笔操作之后成本价还会变，补上才能和页头的当前成本价对上。
+ * 成本按移动加权平均，卖出不改变成本价，补上端点是为了标出当前持仓状态。
  */
 const costPoints = computed<CostPoint[]>(() => {
   const cur = holding.value
   if (!cur) return []
-  const points = buildCostHistory(cur.fund, cur.fee, fundTrades.value)
+  const points = buildCostHistory(cur.fund, fundTrades.value)
   if (points.length === 0) return points
 
   const now = today()
@@ -327,7 +327,7 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
       </div>
 
       <!-- 关键指标 -->
-      <div class="grid grid-cols-2 gap-x-4 gap-y-4 p-4 sm:grid-cols-5 sm:p-5">
+      <div class="grid grid-cols-2 gap-x-4 gap-y-4 p-4 sm:grid-cols-3 sm:p-5 lg:grid-cols-7">
         <Metric label="最新净值" :value="h.nav.toFixed(4)" :sub="`${h.navDate}`" />
         <Metric
           label="净值日涨跌"
@@ -342,12 +342,13 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
           </template>
           <template v-else #sub>已公布净值日涨跌幅</template>
         </Metric>
+        <Metric label="持有份额" :value="shares(h.shares)" />
         <Metric
           label="持仓成本价"
           :value="h.costPrice.toFixed(4)"
           :sub="`原始 ${h.rawCostPrice.toFixed(4)}`"
         />
-        <Metric label="浮动盈亏" :value="money(h.profit)" :tone="h.profit">
+        <Metric label="持仓盈亏" :value="money(h.profit)" :tone="h.profit">
           <template #sub>
             <ChangeText :value="h.profitRate" :text="pct(h.profitRate)" />
           </template>
@@ -356,9 +357,12 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
           label="已实现盈亏"
           :value="money(h.realizedProfit)"
           :tone="h.realizedProfit"
-        >
-          <template #sub>总盈亏 {{ money(h.profit + h.realizedProfit) }}</template>
-        </Metric>
+        />
+        <Metric
+          label="总盈亏"
+          :value="money(h.totalProfit)"
+          :tone="h.totalProfit"
+        />
       </div>
     </div>
 
@@ -413,7 +417,7 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
         />
         <StatTile label="市值" :value="money(h.marketValue)" />
         <StatTile
-          label="浮动盈亏"
+          label="持仓盈亏"
           :value="money(h.profit)"
           :tone="h.profit >= 0 ? 'up' : 'down'"
         >
@@ -425,9 +429,12 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
           label="已实现盈亏"
           :value="money(h.realizedProfit)"
           :tone="h.realizedProfit >= 0 ? 'up' : 'down'"
-        >
-          <template #hint>总盈亏 {{ money(h.profit + h.realizedProfit) }}</template>
-        </StatTile>
+        />
+        <StatTile
+          label="总盈亏"
+          :value="money(h.totalProfit)"
+          :tone="h.totalProfit >= 0 ? 'up' : 'down'"
+        />
         <StatTile
           label="隐性成本"
           :value="money(h.hiddenCost)"
@@ -523,9 +530,9 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
 
             <div class="h-px bg-border" />
 
-            <Row label="浮动盈亏（未实现）" :value="money(h.profit)" />
+            <Row label="持仓盈亏（未实现）" :value="money(h.profit)" />
             <Row label="已实现盈亏（已落袋）" :value="money(h.realizedProfit)" />
-            <Row label="总盈亏" :value="money(h.profit + h.realizedProfit)" strong />
+            <Row label="总盈亏" :value="money(h.totalProfit)" strong />
 
             <div class="rounded-lg bg-surface-2 px-3 py-2 text-[11px] leading-relaxed text-text-muted">
               <IconClock :width="12" :height="12" class="mr-1 inline" />
@@ -552,11 +559,11 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
         >
           <span class="flex items-center gap-1.5">
             <span class="h-0.5 w-4 rounded bg-warn" />
-            持仓成本价（含费）
+            持仓成本价（含买入费）
           </span>
           <span class="flex items-center gap-1.5">
             <span class="h-0.5 w-4 rounded border-t border-dashed border-info" />
-            原始成本价（不含费）
+            原始成本价（不含买入费）
           </span>
           <span class="flex items-center gap-1.5">
             <span class="h-2 w-2 rounded-full bg-up" />
@@ -587,7 +594,7 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
               <tr class="border-b border-border text-[11px] text-text-muted">
                 <th class="px-4 py-2 text-left font-medium sm:px-5">买入日期</th>
                 <th class="px-3 py-2 text-right font-medium">剩余份额</th>
-                <th class="px-3 py-2 text-right font-medium">批次成本价</th>
+                <th class="px-3 py-2 text-right font-medium">买入净值</th>
                 <th class="px-3 py-2 text-right font-medium">持有天数</th>
                 <th class="px-3 py-2 text-right font-medium">赎回费率</th>
                 <th class="px-4 py-2 text-right font-medium sm:px-5">距下一档</th>
@@ -606,7 +613,7 @@ const RANGES: ('30' | '90' | '180' | 'all')[] = ['30', '90', '180', 'all']
                     原 {{ shares(lot.originalShares) }}
                   </div>
                 </td>
-                <td class="num px-3 py-2.5 text-right">{{ lot.costPrice.toFixed(4) }}</td>
+                <td class="num px-3 py-2.5 text-right">{{ lot.nav.toFixed(4) }}</td>
                 <td class="num px-3 py-2.5 text-right text-text-secondary">{{ lot.holdingDays }}</td>
                 <td class="num px-3 py-2.5 text-right text-warn">{{ lot.redeemRate.toFixed(2) }}%</td>
                 <td class="num px-4 py-2.5 text-right text-text-secondary sm:px-5">

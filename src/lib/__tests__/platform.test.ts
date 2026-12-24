@@ -3,6 +3,67 @@ import { detectPlatform } from '../platform'
 
 const g = globalThis as Record<string, unknown>
 
+/** 够用的 IndexedDB 替身：open / transaction / get / put */
+function fakeIdb(data = new Map<string, string>(), opts: { failOpen?: boolean } = {}) {
+  const store = {
+    get(key: string) {
+      const request: Record<string, unknown> = { result: undefined, error: null }
+      queueMicrotask(() => {
+        request.result = data.get(key)
+        ;(request.onsuccess as (() => void) | undefined)?.()
+      })
+      return request
+    },
+    put(value: string, key: string) {
+      data.set(key, value)
+      return { onsuccess: null, onerror: null }
+    },
+  }
+  const db = {
+    objectStoreNames: { contains: (name: string) => name === 'kv' },
+    createObjectStore: () => store,
+    transaction: () => {
+      const tx: Record<string, unknown> = { objectStore: () => store, error: null }
+      queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.())
+      return tx
+    },
+  }
+  const factory = {
+    open: () => {
+      const request: Record<string, unknown> = { result: db, error: null }
+      queueMicrotask(() => {
+        if (opts.failOpen) {
+          request.error = new Error('打不开')
+          ;(request.onerror as (() => void) | undefined)?.()
+          return
+        }
+        ;(request.onupgradeneeded as (() => void) | undefined)?.()
+        ;(request.onsuccess as (() => void) | undefined)?.()
+      })
+      return request
+    },
+  }
+  return { factory, data }
+}
+
+function fakeLocalStorage(entries: Record<string, string> = {}) {
+  const store = new Map(Object.entries(entries))
+  return {
+    store,
+    get length() {
+      return store.size
+    },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v)
+    },
+    removeItem: (k: string) => {
+      store.delete(k)
+    },
+  }
+}
+
 afterEach(() => {
   delete g.__TAURI_INTERNALS__
   delete g.Capacitor
@@ -63,7 +124,61 @@ describe('KV 存储按环境选实现', () => {
     expect(await kv.get('ledger:funds')).toBe('[]')
   })
 
-  it('浏览器环境用 localStorage', async () => {
+  it('浏览器环境优先用 IndexedDB，不再写 localStorage', async () => {
+    const idb = fakeIdb()
+    const ls = fakeLocalStorage()
+    g.window = { indexedDB: idb.factory, localStorage: ls }
+    const { getKv } = await import('../platform')
+    const kv = await getKv()
+    expect(await kv.describe()).toContain('IndexedDB')
+
+    await kv.set('ledger:funds', '[]')
+    expect(await kv.get('ledger:funds')).toBe('[]')
+    expect(idb.data.get('ledger:funds')).toBe('[]')
+    expect(ls.store.size).toBe(0)
+  })
+
+  it('旧 localStorage 数据迁移到 IndexedDB 后删掉', async () => {
+    const idb = fakeIdb()
+    const ls = fakeLocalStorage({
+      'jijin:ledger:funds': '[{"a":1}]',
+      'jijin:ledger:trades': '[]',
+      'other-app': 'x', // 不带前缀的键不动
+    })
+    g.window = { indexedDB: idb.factory, localStorage: ls }
+    const { getKv } = await import('../platform')
+    const kv = await getKv()
+
+    expect(await kv.get('ledger:funds')).toBe('[{"a":1}]')
+    expect(idb.data.get('ledger:trades')).toBe('[]')
+    expect(ls.store.has('jijin:ledger:funds')).toBe(false)
+    expect(ls.store.get('other-app')).toBe('x')
+  })
+
+  it('IndexedDB 里已有的键不被旧数据覆盖', async () => {
+    const idb = fakeIdb(new Map([['ledger:funds', '[{"new":1}]']]))
+    const ls = fakeLocalStorage({ 'jijin:ledger:funds': '[{"old":1}]' })
+    g.window = { indexedDB: idb.factory, localStorage: ls }
+    const { getKv } = await import('../platform')
+    const kv = await getKv()
+
+    expect(await kv.get('ledger:funds')).toBe('[{"new":1}]')
+    expect(ls.store.has('jijin:ledger:funds')).toBe(false)
+  })
+
+  it('IndexedDB 打不开时退回 localStorage', async () => {
+    const idb = fakeIdb(new Map(), { failOpen: true })
+    const ls = fakeLocalStorage()
+    g.window = { indexedDB: idb.factory, localStorage: ls }
+    const { getKv } = await import('../platform')
+    const kv = await getKv()
+
+    expect(await kv.describe()).toContain('localStorage')
+    await kv.set('k', 'v')
+    expect(ls.store.get('jijin:k')).toBe('v')
+  })
+
+  it('浏览器没有 IndexedDB 时退回 localStorage', async () => {
     g.window = {
       localStorage: {
         store: new Map<string, string>(),
@@ -83,7 +198,7 @@ describe('KV 存储按环境选实现', () => {
     expect(await kv.get('k')).toBe('v')
   })
 
-  it('键统一加 jijin: 前缀', async () => {
+  it('退回 localStorage 时键统一加 jijin: 前缀', async () => {
     g.window = {
       localStorage: {
         store: new Map<string, string>(),

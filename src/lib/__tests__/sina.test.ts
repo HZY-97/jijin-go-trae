@@ -183,7 +183,7 @@ describe('DEFAULT_INDEXES', () => {
 })
 
 describe('TTL_INDEX', () => {
-  it('指数缓存 60 秒', () => {
-    expect(sina.TTL_INDEX).toBe(60)
+  it('指数缓存 60 秒（单位毫秒）', () => {
+    expect(sina.TTL_INDEX).toBe(60 * 1000)
   })
 })

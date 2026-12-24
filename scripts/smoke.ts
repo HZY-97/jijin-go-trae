@@ -89,7 +89,7 @@ async function main(): Promise<void> {
       (hs?.lots ?? []).every((l, i, a) => i === 0 || l.date >= a[i - 1].date),
     )
     check(
-      '总盈亏 = 浮动盈亏 + 已实现盈亏',
+      '总盈亏 = 持仓盈亏 + 已实现盈亏',
       Math.abs(
         portfolio.summary.totalProfit -
           (portfolio.summary.profit + portfolio.summary.realizedProfit),

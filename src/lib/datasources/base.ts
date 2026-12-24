@@ -62,7 +62,7 @@ interface CachePayload {
 }
 
 export class DiskCache {
-  private readonly key: string
+  readonly key: string
   readonly ttl: number
 
   constructor(key: string, ttl: number) {
@@ -85,10 +85,18 @@ export interface Cached<T> {
   error: string | null
 }
 
-export async function cached<T>(
+/**
+ * 同一个缓存 key 的在途请求：并发调用共用一次读缓存 + 抓取 + 落盘，结束后立刻清掉。
+ * 组合刷新、详情页查净值、记一笔时查净值会同时要同一只基金的数据，不去重就是重复打上游。
+ */
+const inflight = new Map<string, Promise<Cached<unknown>>>()
+
+const inflightKey = (key: string, force: boolean) => `${force ? 'force' : 'normal'}:${key}`
+
+async function load<T>(
   cache: DiskCache,
   fetcher: () => Promise<T>,
-  force = false,
+  force: boolean,
 ): Promise<Cached<T>> {
   const hit = await cache.read()
   const fresh = hit !== null && Date.now() - hit.fetchedAt < cache.ttl
@@ -104,4 +112,25 @@ export async function cached<T>(
     }
     return { data: null, stale: false, error: err instanceof Error ? err.message : String(err) }
   }
+}
+
+export function cached<T>(
+  cache: DiskCache,
+  fetcher: () => Promise<T>,
+  force = false,
+): Promise<Cached<T>> {
+  const key = inflightKey(cache.key, force)
+  // 普通调用可以搭「强制刷新」的车（拿到的只会更新）；
+  // 强制刷新不能搭普通的车 —— 那趟可能直接命中缓存交差，等于没强制。
+  const running =
+    inflight.get(key) ?? (force ? undefined : inflight.get(inflightKey(cache.key, true)))
+  if (running) return running as Promise<Cached<T>>
+
+  const run = load(cache, fetcher, force)
+  inflight.set(key, run)
+  const clear = () => {
+    if (inflight.get(key) === run) inflight.delete(key)
+  }
+  run.then(clear, clear)
+  return run
 }

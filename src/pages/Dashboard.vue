@@ -184,10 +184,10 @@ const pendingCount = computed(() => store.holdings.filter((h) => h.shares <= 0).
           </div>
 
           <div
-            class="hidden grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3 lg:grid lg:grid-cols-4 lg:gap-x-8"
+            class="hidden grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3 lg:grid lg:grid-cols-5 lg:gap-x-8"
           >
             <MiniStat label="持仓成本" :value="money(store.summary.costAmount)" />
-            <MiniStat label="浮动盈亏">
+            <MiniStat label="持仓盈亏">
               <template #value>
                 <ChangeText :value="store.summary.profit" :text="money(store.summary.profit)" />
               </template>
@@ -206,7 +206,14 @@ const pendingCount = computed(() => store.holdings.filter((h) => h.shares <= 0).
                   :text="money(store.summary.realizedProfit)"
                 />
               </template>
-              <template #sub>总盈亏 {{ money(store.summary.totalProfit) }}</template>
+            </MiniStat>
+            <MiniStat label="总盈亏">
+              <template #value>
+                <ChangeText
+                  :value="store.summary.totalProfit"
+                  :text="money(store.summary.totalProfit)"
+                />
+              </template>
             </MiniStat>
             <MiniStat label="隐性成本">
               <template #value>
@@ -222,7 +229,7 @@ const pendingCount = computed(() => store.holdings.filter((h) => h.shares <= 0).
       <div class="grid grid-cols-2 gap-3 lg:hidden">
         <StatTile label="持仓成本" :value="money(store.summary.costAmount)" />
         <StatTile
-          label="浮动盈亏"
+          label="持仓盈亏"
           :value="money(store.summary.profit)"
           :tone="store.summary.profit >= 0 ? 'up' : 'down'"
         >
@@ -237,9 +244,12 @@ const pendingCount = computed(() => store.holdings.filter((h) => h.shares <= 0).
           label="已实现盈亏"
           :value="money(store.summary.realizedProfit)"
           :tone="store.summary.realizedProfit >= 0 ? 'up' : 'down'"
-        >
-          <template #hint>总盈亏 {{ money(store.summary.totalProfit) }}</template>
-        </StatTile>
+        />
+        <StatTile
+          label="总盈亏"
+          :value="money(store.summary.totalProfit)"
+          :tone="store.summary.totalProfit >= 0 ? 'up' : 'down'"
+        />
         <StatTile
           label="隐性成本"
           :value="money(store.summary.hiddenCost)"
@@ -363,7 +373,7 @@ const pendingCount = computed(() => store.holdings.filter((h) => h.shares <= 0).
               <th class="px-3 py-2 text-right font-medium">持有份额</th>
               <th class="px-3 py-2 text-right font-medium">成本价</th>
               <th class="px-3 py-2 text-right font-medium">净值</th>
-              <th class="px-3 py-2 text-right font-medium">浮动盈亏</th>
+              <th class="px-3 py-2 text-right font-medium">持仓盈亏</th>
               <th class="px-3 py-2 text-right font-medium">隐性成本</th>
               <th class="px-4 py-2 text-right font-medium sm:px-5">市值</th>
             </tr>

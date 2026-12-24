@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Badge, Button, EmptyState } from './ui'
 import { IconPlus, IconTrash } from './icons'
@@ -43,6 +43,9 @@ const props = withDefaults(
 
 const store = useStore()
 
+/** 每页笔数 —— 几万笔流水一次全渲染会把页面拖死 */
+const PAGE_SIZE = 50
+
 /** 按日期倒序；同一天按 id 倒序（后记的那笔排在前面） */
 const sorted = computed(() =>
   [...props.trades].sort(
@@ -50,13 +53,29 @@ const sorted = computed(() =>
   ),
 )
 
+const page = ref(1)
+const pageCount = computed(() => Math.max(1, Math.ceil(sorted.value.length / PAGE_SIZE)))
+const paged = computed(() => {
+  const from = (page.value - 1) * PAGE_SIZE
+  return sorted.value.slice(from, from + PAGE_SIZE)
+})
+
+// 删掉整页之后别停在空页上
+watch(pageCount, (count) => {
+  if (page.value > count) page.value = count
+})
+
+/** 基金名查表：每行两次线性 find 在大账本里是 O(行数 × 基金数) */
+const fundNames = computed(() => {
+  const map = new Map<string, string>()
+  for (const f of store.funds) map.set(f.fund.code, f.fund.name)
+  for (const h of store.holdings) if (!map.has(h.fund.code)) map.set(h.fund.code, h.fund.name)
+  return map
+})
+
 /** 基金名：已添加的档案优先，其次持仓，最后退回代码 */
 function fundName(code: string): string {
-  return (
-    store.funds.find((f) => f.fund.code === code)?.fund.name ??
-    store.holdings.find((h) => h.fund.code === code)?.fund.name ??
-    code
-  )
+  return fundNames.value.get(code) ?? code
 }
 
 /** 相对日期标签；超过 30 天时 relativeDay 退化成短日期，此时不再重复展示 */
@@ -95,7 +114,7 @@ async function remove(t: Trade) {
   busyId.value = t.id
   error.value = null
   try {
-    await api.deleteTrade(t.id)
+    await api.deleteTrade(t.id, t.fundCode)
     await store.refresh()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '删除失败'
@@ -105,7 +124,13 @@ async function remove(t: Trade) {
 }
 
 /** 让页面能直接触发「记一笔」（全局流水页的页头按钮用它） */
-defineExpose({ openCreate })
+defineExpose({
+  openCreate,
+  /** 筛选条件变了就回到第一页 */
+  resetPage() {
+    page.value = 1
+  },
+})
 </script>
 
 <template>
@@ -168,7 +193,7 @@ defineExpose({ openCreate })
               </thead>
               <tbody>
                 <tr
-                  v-for="t in sorted"
+                  v-for="t in paged"
                   :key="t.id"
                   class="border-b border-border last:border-0 hover:bg-surface-2"
                 >
@@ -235,7 +260,7 @@ defineExpose({ openCreate })
         <!-- ===== 移动端卡片 ===== -->
         <div class="space-y-2 lg:hidden">
           <div
-            v-for="t in sorted"
+            v-for="t in paged"
             :key="t.id"
             class="rounded-lg border border-border bg-surface-2/50 p-3.5"
           >
@@ -290,6 +315,20 @@ defineExpose({ openCreate })
                 <IconTrash :width="13" :height="13" />
               </button>
             </div>
+          </div>
+        </div>
+
+        <!-- ===== 分页 ===== -->
+        <div
+          v-if="sorted.length > PAGE_SIZE"
+          class="mt-3 flex items-center justify-between gap-3 text-xs text-text-muted"
+        >
+          <span class="num">
+            第 {{ page }} / {{ pageCount }} 页 · 共 {{ sorted.length }} 笔
+          </span>
+          <div class="flex items-center gap-2">
+            <Button size="sm" :disabled="page <= 1" @click="page -= 1">上一页</Button>
+            <Button size="sm" :disabled="page >= pageCount" @click="page += 1">下一页</Button>
           </div>
         </div>
       </template>

@@ -177,7 +177,7 @@ describe('应用渲染', () => {
     const body = text()
     expect(body).toContain('组合总览')
     expect(body).toContain('持仓成本')
-    expect(body).toContain('浮动盈亏')
+    expect(body).toContain('持仓盈亏')
     expect(body).toContain('已实现盈亏')
     expect(body).toContain('总盈亏')
     expect(body).toContain('隐性成本')
@@ -190,13 +190,13 @@ describe('应用渲染', () => {
     const body = text()
     expect(body).toContain('净值走势')
     expect(body).toContain('持仓批次')
-    expect(body).toContain('批次成本价')
+    expect(body).toContain('买入净值')
     expect(body).toContain('持有天数')
     expect(body).toContain('已实现盈亏')
     // 成本变化曲线：演示数据里 161725 有 7 笔操作
     expect(body).toContain('持仓成本变化')
     expect(body).toContain('共 7 笔操作')
-    expect(body).toContain('原始成本价（不含费）')
+    expect(body).toContain('原始成本价（不含买入费）')
   })
 
   it('基金详情页的「流水」标签列出这只基金的全部流水', async () => {

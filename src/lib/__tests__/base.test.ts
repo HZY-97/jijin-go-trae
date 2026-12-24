@@ -127,6 +127,102 @@ describe('cached', () => {
 })
 
 /* ============================================================
+   cached —— 同 key 在途去重
+   ============================================================ */
+
+describe('cached 在途去重', () => {
+  /** 手工控制抓取何时结束，才能造出「在途」窗口 */
+  function deferred<T>() {
+    let resolve!: (v: T) => void
+    let reject!: (e: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('同 key 并发只抓一次，两个调用拿到同一份结果', async () => {
+    const gate = deferred<{ v: number }>()
+    const fetcher = vi.fn(() => gate.promise)
+
+    const p1 = base.cached(new base.DiskCache('k', 600), fetcher)
+    const p2 = base.cached(new base.DiskCache('k', 600), fetcher)
+    gate.resolve({ v: 1 })
+
+    expect(await p1).toEqual({ data: { v: 1 }, stale: false, error: null })
+    expect(await p2).toEqual({ data: { v: 1 }, stale: false, error: null })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('不同 key 互不干扰', async () => {
+    const f1 = vi.fn().mockResolvedValue({ v: 1 })
+    const f2 = vi.fn().mockResolvedValue({ v: 2 })
+    const [a, b] = await Promise.all([
+      base.cached(new base.DiskCache('k1', 600), f1),
+      base.cached(new base.DiskCache('k2', 600), f2),
+    ])
+    expect(f1).toHaveBeenCalledTimes(1)
+    expect(f2).toHaveBeenCalledTimes(1)
+    expect(a.data).toEqual({ v: 1 })
+    expect(b.data).toEqual({ v: 2 })
+  })
+
+  it('请求结束后不留残留，下一次调用重新走缓存', async () => {
+    const fetcher = vi.fn().mockResolvedValue({ v: 1 })
+    await base.cached(new base.DiskCache('k', 600), fetcher)
+    // 上一轮已写回新鲜缓存，第二次不该再抓
+    await base.cached(new base.DiskCache('k', 600), fetcher)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('force 不搭普通在途请求的车（那趟可能直接命中缓存交差）', async () => {
+    seed('k', { v: 1 }, 0) // 新鲜缓存：普通调用会直接命中
+    const gate = deferred<{ v: number }>()
+    const normal = vi.fn(() => gate.promise)
+    const forced = vi.fn().mockResolvedValue({ v: 2 })
+
+    const p1 = base.cached(new base.DiskCache('k', 600), normal)
+    const p2 = base.cached(new base.DiskCache('k', 600), forced, true)
+    gate.resolve({ v: 1 })
+
+    await p1
+    expect(await p2).toEqual({ data: { v: 2 }, stale: false, error: null })
+    expect(forced).toHaveBeenCalledTimes(1)
+  })
+
+  it('普通调用可以搭 force 在途请求的车（拿到的只会更新）', async () => {
+    const gate = deferred<{ v: number }>()
+    const forced = vi.fn(() => gate.promise)
+    const normal = vi.fn().mockResolvedValue({ v: 9 })
+
+    const p1 = base.cached(new base.DiskCache('k', 600), forced, true)
+    const p2 = base.cached(new base.DiskCache('k', 600), normal)
+    gate.resolve({ v: 2 })
+
+    expect((await p1).data).toEqual({ v: 2 })
+    expect((await p2).data).toEqual({ v: 2 })
+    expect(normal).not.toHaveBeenCalled()
+  })
+
+  it('在途失败不会留下残留，后续调用能重新抓', async () => {
+    const gate = deferred<{ v: number }>()
+    const failing = vi.fn(() => gate.promise)
+    const p1 = base.cached(new base.DiskCache('k', 600), failing)
+    const p2 = base.cached(new base.DiskCache('k', 600), failing)
+    gate.reject(new Error('网络炸了'))
+
+    expect((await p1).error).toBe('网络炸了')
+    expect((await p2).error).toBe('网络炸了')
+    expect(failing).toHaveBeenCalledTimes(1)
+
+    const retry = vi.fn().mockResolvedValue({ v: 3 })
+    expect((await base.cached(new base.DiskCache('k', 600), retry)).data).toEqual({ v: 3 })
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
+})
+
+/* ============================================================
    HTTP 层
    ============================================================ */
 

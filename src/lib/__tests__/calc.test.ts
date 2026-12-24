@@ -389,7 +389,7 @@ describe('deriveHolding', () => {
     expect(h.holdingDays).toBe(0)
   })
 
-  it('成本价按 FIFO 批次加权', () => {
+  it('成本价按移动加权平均（买入累加份额与成本）', () => {
     const h = derive(
       [
         tr('a', '2025-01-01', 'buy', 10000, 1.0),
@@ -402,6 +402,24 @@ describe('deriveHolding', () => {
     expect(h.shares).toBe(20000)
     expect(h.costPrice).toBe(1.5)
     expect(h.rawCostPrice).toBe(1.5)
+  })
+
+  it('卖出按当时的整体均价扣成本，成本价不变', () => {
+    const h = derive(
+      [
+        tr('a', '2026-01-01', 'buy', 10000, 3.0),
+        tr('b', '2026-02-01', 'buy', 10000, 1.0),
+        tr('s', '2026-03-01', 'sell', 10000, 2.0),
+      ],
+      { dailyHoldRate: 0 },
+      '2026-03-01',
+      2.0,
+    )
+    // 均价 (30000 + 10000) / 20000 = 2.0；卖出 10000 份按 2.0 扣成本
+    expect(h.shares).toBe(10000)
+    expect(h.costPrice).toBe(2)
+    expect(h.realizedProfit).toBe(0)
+    expect(h.profit).toBe(0)
   })
 
   it('原始成本价不含买入费', () => {
@@ -475,7 +493,7 @@ describe('deriveHolding', () => {
     expect(h.holdFeeAccrued).toBeCloseTo(sold + kept, 2)
   })
 
-  it('已实现盈亏 = 卖出净额 − 命中批次成本 − 已卖出份额的持有费', () => {
+  it('已实现盈亏 = 卖出净额 − 卖出时均价 × 份额 − 已卖出份额的持有费', () => {
     const h = derive(
       [
         tr('a', '2025-01-01', 'buy', 10000, 1.0),
@@ -487,12 +505,15 @@ describe('deriveHolding', () => {
       '2025-07-05',
       2.0,
     )
-    expect(h.realizedProfit).toBe(15000)
-    expect(h.profit).toBe(0)
+    // 卖出时均价 1.5：25000 − 15000 = 10000 落袋
+    expect(h.realizedProfit).toBe(10000)
+    // 剩下 20000 份成本 35000，市值 40000
+    expect(h.costPrice).toBe(1.75)
+    expect(h.profit).toBe(5000)
     expect(h.profit + h.realizedProfit).toBe(15000)
   })
 
-  it('恒等式：浮动 + 已实现 = 市值 + 净现金流 − 持有费', () => {
+  it('恒等式：持仓盈亏 + 已实现 = 市值 + 净现金流 − 持有费', () => {
     const trades = [
       tr('a', '2025-01-01', 'buy', 10000, 1.0),
       tr('b', '2025-03-01', 'sell', 3000, 1.2),
@@ -533,6 +554,19 @@ describe('deriveHolding', () => {
     )
     expect(h.lots[0].redeemRate).toBe(0) // 365 天 → 0% 档
     expect(h.lots[1].redeemRate).toBe(0.5) // 7 天 → 0.5% 档
+  })
+
+  it('总盈亏 = 持仓盈亏 + 已实现盈亏，已含持有期间计提的持有费', () => {
+    const trades = [
+      tr('a', '2025-01-01', 'buy', 10000, 1.0, { feeRate: 1.5, fee: 150 }),
+      tr('b', '2025-06-01', 'buy', 10000, 2.0),
+      tr('s', '2025-07-01', 'sell', 10000, 2.5, { feeRate: 0.5, fee: 125 }),
+    ]
+    const h = derive(trades, { dailyHoldRate: 1.2 }, '2025-07-05', 2.0)
+    expect(h.totalProfit).toBeCloseTo(h.profit + h.realizedProfit, 2)
+    // 券商口径（市值 20000 + 卖出净额 24875 − 买入成本 30150 = 14725）不含持有费，
+    // 总盈亏比它少一个累计持有费
+    expect(14725 - h.totalProfit).toBeCloseTo(h.holdFeeAccrued, 2)
   })
 
   it('隐性成本 = 申购费 + 赎回费 + 持有费', () => {
@@ -671,18 +705,14 @@ describe('deriveHolding', () => {
    ============================================================ */
 
 describe('buildCostHistory', () => {
-  const history = (trades: Trade[], over: Partial<FeeProfile> = {}) =>
-    calc.buildCostHistory(fund, feeProfile(over), trades)
+  const history = (trades: Trade[]) => calc.buildCostHistory(fund, trades)
 
   it('无流水时没有点', () => {
     expect(history([])).toEqual([])
   })
 
   it('单笔买入给出含费与不含费成本价', () => {
-    const [p] = history(
-      [tr('a', '2026-01-01', 'buy', 10000, 1.0, { feeRate: 1.5, fee: 150 })],
-      { dailyHoldRate: 0 },
-    )
+    const [p] = history([tr('a', '2026-01-01', 'buy', 10000, 1.0, { feeRate: 1.5, fee: 150 })])
     expect(p).toMatchObject({
       tradeId: 'a',
       date: '2026-01-01',
@@ -696,39 +726,30 @@ describe('buildCostHistory', () => {
   })
 
   it('加仓拉低成本价', () => {
-    const pts = history(
-      [
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-        tr('b', '2026-03-01', 'buy', 10000, 0.5),
-      ],
-      { dailyHoldRate: 0 },
-    )
+    const pts = history([
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+      tr('b', '2026-03-01', 'buy', 10000, 0.5),
+    ])
     expect(pts.map((p) => p.costPrice)).toEqual([1, 0.75])
     expect(pts[1].sharesAfter).toBe(20000)
   })
 
   it('加仓抬高成本价', () => {
-    const pts = history(
-      [
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-        tr('b', '2026-03-01', 'buy', 10000, 2.0),
-      ],
-      { dailyHoldRate: 0 },
-    )
+    const pts = history([
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+      tr('b', '2026-03-01', 'buy', 10000, 2.0),
+    ])
     expect(pts.map((p) => p.costPrice)).toEqual([1, 1.5])
   })
 
-  it('卖出按 FIFO 赎回最早的批次，剩余批次成本价不变', () => {
-    const pts = history(
-      [
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-        tr('b', '2026-03-01', 'buy', 10000, 2.0),
-        tr('s', '2026-04-01', 'sell', 10000, 2.5),
-      ],
-      { dailyHoldRate: 0 },
-    )
-    // 最早那批被整个赎回，剩下的全是 2.0 的那批
-    expect(pts.map((p) => p.costPrice)).toEqual([1, 1.5, 2])
+  it('卖出按当时均价扣成本，剩余成本价不变', () => {
+    const pts = history([
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+      tr('b', '2026-03-01', 'buy', 10000, 2.0),
+      tr('s', '2026-04-01', 'sell', 10000, 2.5),
+    ])
+    // 均价 1.5，卖出 10000 份按 1.5 扣成本，剩下的仍是 1.5
+    expect(pts.map((p) => p.costPrice)).toEqual([1, 1.5, 1.5])
     expect(pts[2].sharesAfter).toBe(10000)
   })
 
@@ -743,30 +764,21 @@ describe('buildCostHistory', () => {
   })
 
   it('清仓后再买入重新有成本价', () => {
-    const pts = history(
-      [
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-        tr('s', '2026-04-01', 'sell', 10000, 2.5),
-        tr('b', '2026-05-01', 'buy', 10000, 0.8),
-      ],
-      { dailyHoldRate: 0 },
-    )
+    const pts = history([
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+      tr('s', '2026-04-01', 'sell', 10000, 2.5),
+      tr('b', '2026-05-01', 'buy', 10000, 0.8),
+    ])
     expect(pts.map((p) => p.costPrice)).toEqual([1, null, 0.8])
   })
 
-  it('持有费计到操作当天为止', () => {
-    const pts = history(
-      [
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-        tr('b', '2026-01-11', 'buy', 10000, 1.0),
-      ],
-      { dailyHoldRate: 1.2 },
-    )
-    // 第一笔当天没有持有费
-    expect(pts[0].costPrice).toBe(1)
-    // 第二笔：前 10000 份存活 10 天 → 10000 × 1.0 × 1.2% / 365 × 10 = 3.29
-    // (10000 + 3.29 + 10000) / 20000 = 1.0002
-    expect(pts[1].costPrice).toBe(1.0002)
+  it('持有费不计入成本价', () => {
+    const pts = history([
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+      tr('b', '2026-01-11', 'buy', 10000, 1.0),
+    ])
+    // 两笔都按 1.0 成交，持有费只在隐性成本里，不抬高成本价
+    expect(pts.map((p) => p.costPrice)).toEqual([1, 1])
   })
 
   it('待确认的流水不进曲线', () => {
@@ -793,25 +805,19 @@ describe('buildCostHistory', () => {
   })
 
   it('乱序输入按日期排序', () => {
-    const pts = history(
-      [
-        tr('b', '2026-03-01', 'buy', 10000, 0.5),
-        tr('a', '2026-01-01', 'buy', 10000, 1.0),
-      ],
-      { dailyHoldRate: 0 },
-    )
+    const pts = history([
+      tr('b', '2026-03-01', 'buy', 10000, 0.5),
+      tr('a', '2026-01-01', 'buy', 10000, 1.0),
+    ])
     expect(pts.map((p) => p.tradeId)).toEqual(['a', 'b'])
     expect(pts.map((p) => p.costPrice)).toEqual([1, 0.75])
   })
 
   it('同日多笔按录入顺序', () => {
-    const pts = history(
-      [
-        tr('b', '2026-01-01', 'buy', 10000, 1.0),
-        tr('s', '2026-01-01', 'sell', 5000, 1.2),
-      ],
-      { dailyHoldRate: 0 },
-    )
+    const pts = history([
+      tr('b', '2026-01-01', 'buy', 10000, 1.0),
+      tr('s', '2026-01-01', 'sell', 5000, 1.2),
+    ])
     expect(pts.map((p) => p.tradeId)).toEqual(['b', 's'])
     expect(pts.map((p) => p.sharesAfter)).toEqual([10000, 5000])
     expect(pts[1].costPrice).toBe(1)
@@ -824,7 +830,7 @@ describe('buildCostHistory', () => {
       tr('s', '2026-04-01', 'sell', 6000, 2.5, { feeRate: 0.5, fee: 75 }),
     ]
     const fee = feeProfile({ dailyHoldRate: 0 })
-    const pts = calc.buildCostHistory(fund, fee, trades)
+    const pts = calc.buildCostHistory(fund, trades)
     const last = pts[pts.length - 1]
     const h = calc.deriveHolding(
       fund, fee, trades, 2.5, '2026-04-01', null, null, null, '2026-04-01',
@@ -834,15 +840,17 @@ describe('buildCostHistory', () => {
     expect(last.sharesAfter).toBe(h.shares)
   })
 
-  it('末点停在最后一笔操作，之后计提的持有费不在其中', () => {
+  it('今天与最后一笔操作的成本价一致（持有费不进成本价）', () => {
     const trades = [tr('a', '2026-01-01', 'buy', 10000, 1.0)]
     const fee = feeProfile({ dailyHoldRate: 1.2 })
-    const [p] = calc.buildCostHistory(fund, fee, trades)
+    const [p] = calc.buildCostHistory(fund, trades)
     const now = calc.deriveHolding(
       fund, fee, trades, 1.0, '2026-07-01', null, null, null, '2026-07-01',
     )
     expect(p.costPrice).toBe(1)
-    expect(now.costPrice).toBeGreaterThan(1)
+    expect(now.costPrice).toBe(1)
+    // 持有费照常计提，只是不进成本价
+    expect(now.holdFeeAccrued).toBeGreaterThan(0)
   })
 })
 

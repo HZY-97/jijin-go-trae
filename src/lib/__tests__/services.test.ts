@@ -26,6 +26,8 @@ vi.mock('../platform', () => ({
 
 import * as api from '../services'
 import * as ledger from '../ledger'
+import * as calc from '../calc'
+import type { FundRecord, NavPoint, Trade } from '../../types'
 
 const enc = (s: string) => new TextEncoder().encode(s)
 
@@ -410,11 +412,11 @@ describe('基金与费率', () => {
   })
 
   it('getAutoFee 在费率抓取失败但有旧缓存时标记 stale', async () => {
-    // 预置一条已过期的费率缓存
+    // 预置一条已过期的费率缓存（费率 TTL 是 7 天，所以要老化 8 天）
     store.set(
       'cache:fee:161725',
       JSON.stringify({
-        fetchedAt: Date.now() - 10_000_000,
+        fetchedAt: Date.now() - 8 * 24 * 3600 * 1000,
         data: {
           subscribeRate: 0.1,
           dailyHoldRate: 1.2,
@@ -822,5 +824,138 @@ describe('设置', () => {
     const s = await api.putSettings({ refreshSeconds: 60 })
     expect(s.refreshSeconds).toBe(60)
     expect((await api.getSettings()).refreshSeconds).toBe(60)
+  })
+})
+
+/* ============================================================
+   隐性成本曲线
+   ============================================================ */
+
+describe('buildCostCurve', () => {
+  const AS_OF = '2026-12-24'
+
+  const record = (code: string, dailyHoldRate = 1.7): FundRecord => ({
+    fund: { code, name: code, category: '混合型', company: '测试' },
+    fee: {
+      subscribeRate: 0,
+      dailyHoldRate,
+      redeemTiers: [{ minDays: 0, maxDays: null, rate: 0 }],
+      minSubscribe: 10,
+    },
+    feeSource: 'manual',
+    updatedAt: '',
+  })
+
+  const tr = (
+    id: string,
+    fundCode: string,
+    date: string,
+    side: 'buy' | 'sell',
+    shares: number,
+    nav: number,
+    fee = 0,
+  ): Trade => ({
+    id,
+    fundCode,
+    date,
+    side,
+    shares,
+    nav,
+    amount: shares * nav,
+    feeRate: 0,
+    fee,
+  })
+
+  const point = (date: string, nav: number): NavPoint => ({
+    date,
+    nav,
+    accNav: nav,
+    changePct: 0,
+  })
+
+  /** 逐日 × 逐批次的朴素实现，作为优化版本的对照 */
+  function naive(
+    records: FundRecord[],
+    trades: Trade[],
+    quotes: Map<string, { nav: number }>,
+    histories: Map<string, NavPoint[]>,
+    asOf: string,
+    days = 90,
+  ) {
+    const start = calc.addDays(asOf, -days)
+    const curve: { date: string; value: number }[] = []
+    for (let offset = 0; offset <= days; offset++) {
+      const day = calc.addDays(start, offset)
+      let total = 0
+      for (const t of trades) if (t.date <= day) total += t.fee
+      for (const r of records) {
+        const rate = r.fee.dailyHoldRate
+        if (!rate) continue
+        const nav =
+          histories.get(r.fund.code)?.find((p) => p.date === day)?.nav ??
+          quotes.get(r.fund.code)?.nav
+        if (nav == null) continue
+        const { lots } = calc.deriveLots(trades.filter((t) => t.fundCode === r.fund.code))
+        for (const lot of lots) {
+          if (lot.date > day) continue
+          const held = calc.daysBetween(lot.date, day)
+          if (held <= 0) continue
+          const alive = calc.lotSharesAt(lot, day)
+          if (alive <= 0) continue
+          total += calc.dailyHoldFee(alive * nav, rate, held)
+        }
+      }
+      curve.push({ date: day, value: calc.round2(total) })
+    }
+    return curve
+  }
+
+  it('与逐日逐批次的朴素实现一致', () => {
+    const trades = [
+      tr('a1', '161725', '2026-09-01', 'buy', 10000, 1.0, 12),
+      tr('a2', '161725', '2026-10-01', 'buy', 5000, 1.2),
+      tr('a3', '161725', '2026-11-15', 'sell', 6000, 1.5, 9),
+      tr('a4', '161725', '2026-12-10', 'sell', 2000, 1.4, 3),
+      tr('b1', '110022', '2026-10-20', 'buy', 3000, 2.0, 4.5),
+      tr('b2', '110022', '2026-12-01', 'sell', 1000, 2.2, 2),
+    ]
+    const records = [record('161725'), record('110022')]
+    const quotes = new Map([
+      ['161725', { nav: 1.45 }],
+      ['110022', { nav: 2.25 }],
+    ])
+    const histories = new Map([
+      ['161725', [point('2026-11-01', 1.3), point('2026-12-01', 1.4)]],
+      ['110022', []],
+    ])
+    const byCode = new Map<string, Trade[]>()
+    for (const t of trades) {
+      const list = byCode.get(t.fundCode) ?? []
+      list.push(t)
+      byCode.set(t.fundCode, list)
+    }
+
+    const fast = api.buildCostCurve(records, byCode, quotes as never, histories, AS_OF)
+    const slow = naive(records, trades, quotes, histories, AS_OF)
+
+    expect(fast).toHaveLength(slow.length)
+    fast.forEach((p, i) => {
+      expect(p.date).toBe(slow[i].date)
+      expect(p.value).toBeCloseTo(slow[i].value, 2)
+    })
+  })
+
+  it('持有费率为 0 的基金只贡献申购 / 赎回费', () => {
+    const trades = [tr('a1', '161725', '2026-12-01', 'buy', 10000, 1.0, 12)]
+    const byCode = new Map([['161725', trades]])
+    const curve = api.buildCostCurve(
+      [record('161725', 0)],
+      byCode,
+      new Map([['161725', { nav: 1.0 }]]) as never,
+      new Map(),
+      AS_OF,
+    )
+    expect(curve).toHaveLength(91)
+    expect(curve[curve.length - 1].value).toBe(12)
   })
 })

@@ -76,8 +76,8 @@ export async function importData(payload: {
 
   const validFunds = funds as FundRecord[]
   const validTrades = trades as Trade[]
-  for (const record of validFunds) await ledger.upsertFundRecord(record)
-  for (const trade of validTrades) await ledger.upsertTrade(trade)
+  await ledger.mergeFunds(validFunds)
+  await ledger.mergeTrades(validTrades)
   if (payload.settings) await ledger.putSettings(payload.settings)
 
   return { importedFunds: validFunds.length, importedTrades: validTrades.length }
@@ -95,12 +95,33 @@ export async function clearData(): Promise<{ cleared: boolean }> {
 
 const COST_CURVE_DAYS = 90
 
+/** 行情请求并发上限：几百只基金一次性扇出容易被上游限流，也把连接池占满 */
+const MAX_CONCURRENT_QUOTES = 6
+
 type Quotes = Map<string, eastmoney.BasicInfo>
 type Histories = Map<string, NavPoint[]>
 
+/** 限并发地跑一批任务，结果按下标保序（与 Promise.all 的返回顺序一致） */
+async function mapPool<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const i = cursor++
+      results[i] = await worker(items[i])
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
 async function fetchQuotes(codes: string[], force: boolean): Promise<Quotes> {
   const quotes: Quotes = new Map()
-  const results = await Promise.all(codes.map((c) => eastmoney.fetchBasic(c, force)))
+  const results = await mapPool(codes, MAX_CONCURRENT_QUOTES, (c) => eastmoney.fetchBasic(c, force))
   results.forEach((r, i) => {
     if (r.data) quotes.set(codes[i], r.data)
   })
@@ -113,7 +134,9 @@ async function fetchNavHistories(
 ): Promise<{ histories: Histories; errors: string[] }> {
   const histories: Histories = new Map()
   const errors: string[] = []
-  const results = await Promise.all(codes.map((c) => eastmoney.fetchNavHistory(c, shouldForce(c))))
+  const results = await mapPool(codes, MAX_CONCURRENT_QUOTES, (c) =>
+    eastmoney.fetchNavHistory(c, shouldForce(c)),
+  )
   results.forEach((r, i) => {
     if (r.data) histories.set(codes[i], r.data)
     else if (r.error) errors.push(`${codes[i]} 历史净值获取失败：${r.error}`)
@@ -121,62 +144,165 @@ async function fetchNavHistories(
   return { histories, errors }
 }
 
+/** 日期 → 日序号；与 calc.daysBetween 同口径（本地零点，跨夏令时取整） */
+function dayNumber(date: string): number {
+  return Math.round(calc.parseDate(date).getTime() / 86400000)
+}
+
 /**
  * 隐性成本按日累计曲线。
  * - 申购费 / 赎回费：按费用实际发生日累加
  * - 持有费：按批次存活区间计提（赎回掉的份额不再继续计提）
+ *
+ * 日期先换算成日序号、每天的净值先取成数组，每个批次段只遍历它存活的那几天 ——
+ * 批次上万时不再「每天 × 每个批次」地反复解析日期字符串。
  */
 export function buildCostCurve(
   records: FundRecord[],
-  trades: Trade[],
+  tradesByCode: Map<string, Trade[]>,
   quotes: Quotes,
   histories: Histories,
   asOf: string,
   days = COST_CURVE_DAYS,
 ): { date: string; value: number }[] {
   const start = calc.addDays(asOf, -days)
+  const dayCount = days + 1
+
+  const dates: string[] = []
+  const dayNums: number[] = []
+  for (let offset = 0; offset < dayCount; offset++) {
+    const date = calc.addDays(start, offset)
+    dates.push(date)
+    dayNums.push(dayNumber(date))
+  }
+  const firstDay = dayNums[0]
+  const lastDay = dayNums[dayCount - 1]
 
   const navByDate = new Map<string, Map<string, number>>()
   for (const [code, points] of histories) {
     navByDate.set(code, new Map(points.map((p) => [p.date, p.nav])))
   }
 
-  const lotsByCode = new Map<string, calc.Lot[]>()
-  for (const record of records) {
-    const { lots } = calc.deriveLots(
-      trades.filter((t) => t.fundCode === record.fund.code),
-    )
-    lotsByCode.set(record.fund.code, lots)
+  // 申购费 / 赎回费：按发生日排序后走指针，每天只推进一次，不再每天扫全量流水
+  const fees: { day: number; fee: number }[] = []
+  for (const list of tradesByCode.values()) {
+    for (const t of list) fees.push({ day: dayNumber(t.date), fee: t.fee })
   }
-  const feeByCode = new Map(records.map((r) => [r.fund.code, r.fee]))
+  fees.sort((a, b) => a.day - b.day)
 
-  const curve: { date: string; value: number }[] = []
-  for (let offset = 0; offset <= days; offset++) {
-    const day = calc.addDays(start, offset)
-    let total = 0
+  const totals = new Array<number>(dayCount).fill(0)
+  let cursor = 0
+  let running = 0
+  for (let i = 0; i < dayCount; i++) {
+    while (cursor < fees.length && fees[cursor].day <= dayNums[i]) running += fees[cursor++].fee
+    totals[i] = running
+  }
 
-    for (const trade of trades) {
-      if (trade.date <= day) total += trade.fee
-    }
+  for (const record of records) {
+    const code = record.fund.code
+    const rate = record.fee.dailyHoldRate
+    if (!rate) continue
 
-    for (const [code, lots] of lotsByCode) {
-      const rate = feeByCode.get(code)?.dailyHoldRate ?? 0
-      if (!rate) continue
-      const nav = navByDate.get(code)?.get(day) ?? quotes.get(code)?.nav
-      if (nav == null) continue
-      for (const lot of lots) {
-        if (lot.date > day) continue
-        const held = calc.daysBetween(lot.date, day)
-        if (held <= 0) continue
-        const alive = calc.lotSharesAt(lot, day)
-        if (alive <= 0) continue
-        total += calc.dailyHoldFee(alive * nav, rate, held)
+    const navs = navByDate.get(code)
+    const fallback = quotes.get(code)?.nav
+    const navByOffset = dates.map((d) => navs?.get(d) ?? fallback ?? null)
+
+    const { lots } = calc.deriveLots(tradesByCode.get(code) ?? [])
+    for (const lot of lots) {
+      const lotDay = dayNumber(lot.date)
+      for (let s = 0; s < lot.segments.length; s++) {
+        const seg = lot.segments[s]
+        // 段的边界日归前一段（lotSharesAt 取第一个命中的段）；买入当天不计提
+        const from = Math.max(dayNumber(seg.from) + (s === 0 ? 0 : 1), lotDay + 1)
+        const to = seg.to === null ? lastDay : dayNumber(seg.to)
+        for (let day = Math.max(from, firstDay); day <= Math.min(to, lastDay); day++) {
+          const nav = navByOffset[day - firstDay]
+          if (nav == null) continue
+          totals[day - firstDay] += calc.dailyHoldFee(seg.shares * nav, rate, day - lotDay)
+        }
       }
     }
-
-    curve.push({ date: day, value: calc.round2(total) })
   }
-  return curve
+
+  return dates.map((date, i) => ({ date, value: calc.round2(totals[i]) }))
+}
+
+/**
+ * 成本曲线缓存。
+ *
+ * 曲线只依赖「账本内容 + 截止日 + 净值」，自动刷新（默认 30 秒）里这三样通常都没变，
+ * 重算一遍却要按批次逐日累加。账本版本没动、净值也没动时直接复用上一轮结果。
+ * 键里的账本版本必须在读账本之前取 —— 键比数据新就会把旧曲线当成新的发出去。
+ */
+let costCurveCache: { key: string; curve: { date: string; value: number }[] } | null = null
+
+/** 净值指纹：最新净值与历史净值序列只要有一处变化，指纹就变 */
+function navFingerprint(records: FundRecord[], quotes: Quotes, histories: Histories): string {
+  const parts: string[] = []
+  for (const record of records) {
+    const code = record.fund.code
+    const quote = quotes.get(code)
+    const points = histories.get(code)
+    const last = points?.length ? points[points.length - 1] : null
+    parts.push(
+      `${code}:${quote?.nav ?? ''}:${quote?.navDate ?? ''}` +
+        `:${points?.length ?? 0}:${last?.date ?? ''}:${last?.nav ?? ''}`,
+    )
+  }
+  return parts.join('|')
+}
+
+/**
+ * 账本内容摘要：另一个标签页写进同一份存储时不会经过本进程的版本计数，
+ * 只靠版本会把它当成「没变」，所以再叠一道内容摘要。
+ * 只覆盖成本曲线真正用到的字段：基金代码与持有费率、流水的基金 / 日期 / 方向 / 份额 / 费用 / 待确认。
+ */
+function ledgerDigest(records: FundRecord[], tradesByCode: Map<string, Trade[]>): string {
+  let hash = 0
+  let count = 0
+  const mix = (v: number) => {
+    hash = (Math.imul(hash, 31) + v) | 0
+  }
+  const mixText = (s: string) => {
+    for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i))
+  }
+  for (const record of records) {
+    mixText(record.fund.code)
+    mix(Math.round(record.fee.dailyHoldRate * 10000))
+  }
+  for (const [code, list] of tradesByCode) {
+    mixText(code)
+    for (const t of list) {
+      count++
+      mixText(t.date)
+      mix(t.side === 'buy' ? 1 : 2)
+      mix(t.pending ? 1 : 0)
+      mix(Math.round(t.shares * 100))
+      mix(Math.round(t.fee * 100))
+    }
+  }
+  return `${records.length}:${count}:${hash}`
+}
+
+/** 带缓存的成本曲线；返回副本，调用方改动不会污染缓存 */
+function cachedCostCurve(
+  records: FundRecord[],
+  tradesByCode: Map<string, Trade[]>,
+  quotes: Quotes,
+  histories: Histories,
+  asOf: string,
+  revision: number,
+): { date: string; value: number }[] {
+  const key =
+    `${revision}|${asOf}|${ledgerDigest(records, tradesByCode)}` +
+    `|${navFingerprint(records, quotes, histories)}`
+  if (costCurveCache?.key !== key) {
+    costCurveCache = {
+      key,
+      curve: buildCostCurve(records, tradesByCode, quotes, histories, asOf),
+    }
+  }
+  return costCurveCache.curve.map((p) => ({ ...p }))
 }
 
 /** 一次拿全：持仓 / 流水 / 大盘 / 汇总 / 成本曲线 */
@@ -186,6 +312,9 @@ export async function getPortfolio(options?: { refresh?: boolean }): Promise<Por
   const warnings: string[] = []
   let degraded = false
 
+  // 先取版本再读账本：之后任何写操作（包括本轮结算待确认流水）都会让版本前进，
+  // 下一轮自然不会命中这一轮的缓存。
+  const revision = ledger.getRevision()
   const [records, trades] = await Promise.all([
     ledger.listFundRecords(),
     ledger.listTrades(),
@@ -219,12 +348,21 @@ export async function getPortfolio(options?: { refresh?: boolean }): Promise<Por
   // 但只挂着待确认买入的基金份额也是 0，它不是清仓，必须留着。
   const tradedCodes = new Set(settled.map((t) => t.fundCode))
   const stillPending = new Set(settled.filter((t) => t.pending).map((t) => t.fundCode))
+
+  // 按基金分组一次，推导持仓与成本曲线都复用它 —— 否则每只基金都要扫一遍全量流水
+  const tradesByCode = new Map<string, Trade[]>()
+  for (const t of settled) {
+    const list = tradesByCode.get(t.fundCode)
+    if (list) list.push(t)
+    else tradesByCode.set(t.fundCode, [t])
+  }
+
   const holdings = records.flatMap((record) => {
     const quote = quotes.get(record.fund.code)
     const holding = calc.deriveHolding(
       record.fund,
       record.fee,
-      settled,
+      tradesByCode.get(record.fund.code) ?? [],
       quote?.nav ?? 0,
       quote?.navDate ?? '',
       null,
@@ -258,7 +396,7 @@ export async function getPortfolio(options?: { refresh?: boolean }): Promise<Por
     trades: settled,
     market: market.data,
     summary: calc.summarize(holdings),
-    costCurve: buildCostCurve(records, settled, quotes, histories, asOf),
+    costCurve: cachedCostCurve(records, tradesByCode, quotes, histories, asOf, revision),
     meta: {
       generatedAt: ledger.nowIso(),
       source,
@@ -298,9 +436,8 @@ export async function updateFee(code: string, fee: FeeProfile): Promise<FundReco
 export async function deleteFund(code: string): Promise<{ removed: boolean; removedTrades: number }> {
   const removed = await ledger.deleteFundRecord(code)
   if (!removed) throw new Error(`未找到基金 ${code}`)
-  const trades = (await ledger.listTrades()).filter((t) => t.fundCode === code)
-  for (const trade of trades) await ledger.deleteTrade(trade.id)
-  return { removed, removedTrades: trades.length }
+  const removedTrades = await ledger.deleteTradesByFund(code)
+  return { removed, removedTrades }
 }
 
 /** 从天天基金抓取费率档案（不入库，供表单预览） */
@@ -538,8 +675,9 @@ export interface TradePayload {
 }
 
 export async function listTrades(fundCode?: string): Promise<{ trades: Trade[] }> {
-  let trades = await ledger.listTrades()
-  if (fundCode) trades = trades.filter((t) => t.fundCode === fundCode)
+  const trades = fundCode
+    ? await ledger.listTradesByFund(fundCode)
+    : await ledger.listTrades()
   trades.sort((a, b) => (a.date === b.date ? b.id.localeCompare(a.id) : b.date.localeCompare(a.date)))
   return { trades }
 }
@@ -562,8 +700,8 @@ async function computeRedeemFee(
   tradeId: string,
 ): Promise<{ rate: number; fee: number }> {
   const tiers = feeProfile?.redeemTiers ?? []
-  const existing = (await ledger.listTrades()).filter(
-    (t) => t.fundCode === payload.fundCode && t.id !== tradeId,
+  const existing = (await ledger.listTradesByFund(payload.fundCode)).filter(
+    (t) => t.id !== tradeId,
   )
   const breakdown = calc.redeemBreakdown(
     existing,
@@ -641,12 +779,19 @@ export async function createTrade(payload: TradePayload): Promise<{ trade: Trade
 }
 
 export async function updateTrade(id: string, payload: TradePayload): Promise<{ trade: Trade }> {
-  if (!(await ledger.getTrade(id))) throw new Error(`未找到流水 ${id}`)
-  return { trade: await ledger.upsertTrade(await buildTrade(payload, id)) }
+  const existing = await ledger.getTrade(id)
+  if (!existing) throw new Error(`未找到流水 ${id}`)
+  const next = await buildTrade(payload, id)
+  // 编辑可能把这笔流水挪到另一只基金 —— 旧分片里的那份要删掉
+  if (existing.fundCode !== next.fundCode) await ledger.deleteTrade(id, existing.fundCode)
+  return { trade: await ledger.upsertTrade(next) }
 }
 
-export async function deleteTrade(id: string): Promise<{ deleted: boolean; id: string }> {
-  if (!(await ledger.deleteTrade(id))) throw new Error(`未找到流水 ${id}`)
+export async function deleteTrade(
+  id: string,
+  fundCode?: string,
+): Promise<{ deleted: boolean; id: string }> {
+  if (!(await ledger.deleteTrade(id, fundCode))) throw new Error(`未找到流水 ${id}`)
   return { deleted: true, id }
 }
 

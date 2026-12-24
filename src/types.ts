@@ -4,7 +4,7 @@
  * 核心概念：
  *  - FeeProfile：一只基金的费率档案。买入费率、每日持有费（按日计提）、卖出费率（阶梯）。
  *  - Trade：一笔买入或卖出。
- *  - Holding：由流水推导出的持仓，按 FIFO 批次口径核算成本与盈亏。
+ *  - Holding：由流水推导出的持仓，成本按移动加权平均核算，赎回费档位与持有费按 FIFO 批次计提。
  */
 
 /** 卖出（赎回）费率阶梯：按持有天数分档 */
@@ -96,14 +96,12 @@ export interface LotView {
   tradeId: string
   /** 买入日期 */
   date: string
+  /** 买入净值 */
+  nav: number
   /** 原始买入份额 */
   originalShares: number
   /** 剩余份额 */
   shares: number
-  /** 该批次剩余成本（含买入费与持有费） */
-  cost: number
-  /** 批次成本单价 */
-  costPrice: number
   /** 持有天数（到今天） */
   holdingDays: number
   /** 当前适用的赎回费率 % */
@@ -120,9 +118,9 @@ export interface Holding {
   fee: FeeProfile
   /** 持有份额 */
   shares: number
-  /** 摊薄后的持仓成本价（含买入费与持有费） */
+  /** 持仓成本价（移动加权平均，含买入费，不含持有费） */
   costPrice: number
-  /** 原始成本价（不含费，用于对比） */
+  /** 原始成本价（不含买入费，用于对比） */
   rawCostPrice: number
   /** 最新单位净值 */
   nav: number
@@ -136,12 +134,14 @@ export interface Holding {
   estimateTime: string | null
   /** 市值 */
   marketValue: number
-  /** 浮动盈亏（未实现；= 市值 − 剩余批次成本，已含已计提持有费） */
+  /** 持仓盈亏（未实现；= 市值 − 剩余批次成本，已含已计提持有费） */
   profit: number
-  /** 浮动盈亏率 % */
+  /** 持仓盈亏率 % */
   profitRate: number
-  /** 已实现盈亏（赎回落袋；= Σ 卖出净额 − 命中的 FIFO 批次成本） */
+  /** 已实现盈亏（赎回落袋；= Σ 卖出净额 − 卖出时均价 × 份额 − 已卖出份额的持有费） */
   realizedProfit: number
+  /** 总盈亏 = 持仓盈亏 + 已实现盈亏（已含持有期间计提的持有费） */
+  totalProfit: number
   /** 持仓批次明细（FIFO） */
   lots: LotView[]
   /** 累计买入费用 */
@@ -182,9 +182,9 @@ export interface CostPoint {
   shares: number
   /** 操作后持有份额 */
   sharesAfter: number
-  /** 操作后的摊薄成本价（含买入费与已计提持有费）；已清仓为 null */
+  /** 操作后的持仓成本价（移动加权平均，含买入费）；已清仓为 null */
   costPrice: number | null
-  /** 操作后的原始成本价（不含费）；已清仓为 null */
+  /** 操作后的原始成本价（不含买入费）；已清仓为 null */
   rawCostPrice: number | null
 }
 
@@ -213,7 +213,7 @@ export interface PortfolioSummary {
   profitRate: number
   /** 已实现盈亏合计 */
   realizedProfit: number
-  /** 总盈亏 = 浮动盈亏 + 已实现盈亏 */
+  /** 总盈亏 = 持仓盈亏 + 已实现盈亏 */
   totalProfit: number
   hiddenCost: number
   subscribeFeePaid: number

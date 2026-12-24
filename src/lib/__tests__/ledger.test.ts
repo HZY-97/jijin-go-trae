@@ -314,6 +314,110 @@ describe('交易流水', () => {
   })
 })
 
+describe('交易流水分片', () => {
+  const tradeOf = (id: string, code: string, over: Partial<Trade> = {}): Trade => ({
+    ...trade(id),
+    fundCode: code,
+    ...over,
+  })
+
+  it('按基金分片存储，索引记录有哪些分片', async () => {
+    await ledger.upsertTrade(tradeOf('a', '161725'))
+    await ledger.upsertTrade(tradeOf('b', '110022'))
+    expect(JSON.parse(store.get('ledger:trades:161725')!)).toHaveLength(1)
+    expect(JSON.parse(store.get('ledger:trades:110022')!)).toHaveLength(1)
+    expect(JSON.parse(store.get('ledger:trades:index')!)).toEqual({
+      version: 2,
+      codes: ['161725', '110022'],
+    })
+    // 不再写整块
+    expect(store.get('ledger:trades')).toBeUndefined()
+  })
+
+  it('listTradesByFund 只读那一片', async () => {
+    await ledger.upsertTrade(tradeOf('a', '161725'))
+    await ledger.upsertTrade(tradeOf('b', '110022'))
+    expect((await ledger.listTradesByFund('161725')).map((t) => t.id)).toEqual(['a'])
+    expect(await ledger.listTradesByFund('999999')).toEqual([])
+    expect((await ledger.listTrades()).map((t) => t.id).sort()).toEqual(['a', 'b'])
+  })
+
+  it('旧整块流水自动拆成分片并清空旧 key', async () => {
+    store.set(
+      'ledger:trades',
+      JSON.stringify([tradeOf('a', '161725'), tradeOf('b', '110022'), tradeOf('c', '161725')]),
+    )
+    expect((await ledger.listTrades()).map((t) => t.id).sort()).toEqual(['a', 'b', 'c'])
+    // 片内保持录入顺序 —— 同日多笔的先后关系不能乱
+    expect((await ledger.listTradesByFund('161725')).map((t) => t.id)).toEqual(['a', 'c'])
+    expect(JSON.parse(store.get('ledger:trades')!)).toEqual([])
+    expect(JSON.parse(store.get('ledger:trades:index')!).codes).toEqual(['161725', '110022'])
+  })
+
+  it('mergeTrades 同 id 覆盖、新 id 追加', async () => {
+    await ledger.upsertTrade(tradeOf('a', '161725'))
+    await ledger.mergeTrades([
+      tradeOf('a', '161725', { shares: 2000 }),
+      tradeOf('b', '161725'),
+      tradeOf('c', '110022'),
+    ])
+    const mine = await ledger.listTradesByFund('161725')
+    expect(mine.map((t) => t.id)).toEqual(['a', 'b'])
+    expect(mine[0].shares).toBe(2000)
+    expect((await ledger.listTradesByFund('110022')).map((t) => t.id)).toEqual(['c'])
+  })
+
+  it('deleteTradesByFund 删整片并从索引里摘掉', async () => {
+    await ledger.upsertTrade(tradeOf('a', '161725'))
+    await ledger.upsertTrade(tradeOf('b', '110022'))
+    expect(await ledger.deleteTradesByFund('161725')).toBe(1)
+    expect(await ledger.listTradesByFund('161725')).toEqual([])
+    expect(JSON.parse(store.get('ledger:trades:index')!).codes).toEqual(['110022'])
+    expect((await ledger.listTrades()).map((t) => t.id)).toEqual(['b'])
+  })
+
+  it('deleteTrade 给了 fundCode 就只扫那一片', async () => {
+    await ledger.upsertTrade(tradeOf('a', '161725'))
+    await ledger.upsertTrade(tradeOf('b', '110022'))
+    expect(await ledger.deleteTrade('a', '161725')).toBe(true)
+    expect(await ledger.deleteTrade('a', '161725')).toBe(false)
+    expect((await ledger.listTrades()).map((t) => t.id)).toEqual(['b'])
+  })
+})
+
+describe('账本版本', () => {
+  it('写基金档案与流水都会让版本前进', async () => {
+    const before = ledger.getRevision()
+    await ledger.upsertFundRecord(record())
+    await ledger.upsertTrade(trade())
+    await ledger.deleteTrade('t1')
+    await ledger.deleteFundRecord('161725')
+    expect(ledger.getRevision()).toBeGreaterThan(before)
+  })
+
+  it('读操作与行情缓存写入不改动版本', async () => {
+    await ledger.upsertFundRecord(record())
+    await ledger.upsertTrade(trade())
+    const before = ledger.getRevision()
+    await ledger.listFundRecords()
+    await ledger.listTrades()
+    await ledger.listTradesByFund('161725')
+    // 行情缓存层也走 writeJson，不能算作账本改动
+    await ledger.writeJson('cache:quote:161725', { fetchedAt: 1, data: {} })
+    expect(ledger.getRevision()).toBe(before)
+  })
+
+  it('整本替换与合并也会让版本前进', async () => {
+    const before = ledger.getRevision()
+    await ledger.replaceFunds([record()])
+    await ledger.mergeFunds([record('110022')])
+    await ledger.replaceTrades([trade()])
+    await ledger.mergeTrades([trade('t2')])
+    await ledger.deleteTradesByFund('161725')
+    expect(ledger.getRevision()).toBeGreaterThan(before)
+  })
+})
+
 describe('nowIso', () => {
   it('返回 ISO 串', () => {
     expect(ledger.nowIso()).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/)

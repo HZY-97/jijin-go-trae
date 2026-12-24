@@ -124,7 +124,7 @@ async function removeFund(h: Holding) {
       <!-- ===== 桌面端表格 ===== -->
       <Card class-name="hidden lg:block" body-class="">
         <div class="overflow-x-auto">
-          <table class="w-full min-w-[1120px] text-sm">
+          <table class="w-full min-w-[1220px] text-sm">
             <thead>
               <tr class="border-b border-border text-[11px] text-text-muted">
                 <th class="px-5 py-2.5 text-left font-medium">基金</th>
@@ -132,8 +132,9 @@ async function removeFund(h: Holding) {
                 <th class="px-3 py-2.5 text-right font-medium">成本价</th>
                 <th class="px-3 py-2.5 text-right font-medium">现价 / 估值</th>
                 <th class="px-3 py-2.5 text-right font-medium">市值</th>
-                <th class="px-3 py-2.5 text-right font-medium">浮动盈亏</th>
+                <th class="px-3 py-2.5 text-right font-medium">持仓盈亏</th>
                 <th class="px-3 py-2.5 text-right font-medium">已实现</th>
+                <th class="px-3 py-2.5 text-right font-medium">总盈亏</th>
                 <th class="px-3 py-2.5 text-right font-medium">隐性成本</th>
                 <th class="px-3 py-2.5 text-right font-medium">赎回费</th>
                 <th class="px-3 py-2.5 text-right font-medium">操作</th>
@@ -204,6 +205,9 @@ async function removeFund(h: Holding) {
                   <span v-else class="text-text-muted">—</span>
                 </td>
                 <td class="num px-3 py-3 text-right">
+                  <ChangeText :value="h.totalProfit" :text="money(h.totalProfit)" />
+                </td>
+                <td class="num px-3 py-3 text-right">
                   <span class="text-warn">{{ money(h.hiddenCost) }}</span>
                   <div class="text-[11px] text-text-muted">
                     买 {{ money(h.subscribeFeePaid) }} · 持 {{ money(h.holdFeeAccrued) }}
@@ -244,7 +248,9 @@ async function removeFund(h: Holding) {
                 <div class="truncate text-[15px] font-semibold">{{ h.fund.name }}</div>
                 <div class="num mt-0.5 text-[11px] text-text-muted">
                   {{ h.fund.code }} · {{ h.fund.category }} ·
-                  <template v-if="h.shares > 0">持有 {{ h.holdingDays }} 天</template>
+                  <template v-if="h.shares > 0">
+                    持有 {{ shares(h.shares) }} 份 · {{ h.holdingDays }} 天
+                  </template>
                   <template v-else>尚未建仓</template>
                 </div>
               </div>
@@ -275,6 +281,9 @@ async function removeFund(h: Holding) {
             <CurrentTierBadge v-if="h.shares > 0" :holding="h" />
             <Badge v-if="h.realizedProfit !== 0" :tone="h.realizedProfit >= 0 ? 'up' : 'down'">
               已实现 {{ money(h.realizedProfit) }}
+            </Badge>
+            <Badge :tone="h.totalProfit >= 0 ? 'up' : 'down'">
+              总盈亏 {{ money(h.totalProfit) }}
             </Badge>
             <button
               :disabled="busyCode === h.fund.code"

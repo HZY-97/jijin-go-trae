@@ -1,7 +1,7 @@
 /**
  * 平台适配层：HTTP 传输与 KV 存储。
  *
- *  - web（浏览器 / Vite 开发）：外部接口经 Vite 的 /ext 代理绕过 CORS；存储用 localStorage
+ *  - web（浏览器 / Vite 开发）：外部接口经 Vite 的 /ext 代理绕过 CORS；存储用 IndexedDB（旧 localStorage 数据自动迁移）
  *  - tauri（桌面）：plugin-http 原生发请求（无 CORS）；存储用应用数据目录下的 JSON 文件
  *  - android / ios（Capacitor）：CapacitorHttp 原生请求；存储用 Preferences
  *  - node（脚本测试）：fetch + 内存 Map
@@ -143,6 +143,87 @@ const localStorageKv: KvStore = {
   },
 }
 
+/* ---------- 浏览器：IndexedDB ----------
+   localStorage 只有约 5 MB 配额，而且是同步写 —— 账本一大就写不进去、
+   还会卡住主线程。IndexedDB 容量随磁盘可用空间，写入异步不阻塞。 */
+
+const IDB_NAME = 'jijin-helper'
+const IDB_STORE = 'kv'
+
+function openIdb(factory: IDBFactory): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = factory.open(IDB_NAME, 1)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(IDB_STORE)) {
+        request.result.createObjectStore(IDB_STORE)
+      }
+    }
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+    request.onblocked = () => reject(new Error('IndexedDB 被其他标签页占用'))
+  })
+}
+
+function idbGet(db: IDBDatabase, key: string): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(key)
+    request.onsuccess = () => resolve((request.result as string | undefined) ?? null)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+function idbSet(db: IDBDatabase, key: string, value: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite')
+    tx.objectStore(IDB_STORE).put(value, key)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB 写入被中止'))
+  })
+}
+
+/**
+ * 旧版本把账本存在 localStorage（键带 jijin: 前缀）。
+ * 先全部写进 IndexedDB、成功后才删 localStorage —— 中途中断时旧数据完好，
+ * 下次会重跑；IndexedDB 里已有的键以 IndexedDB 为准。
+ */
+async function migrateFromLocalStorage(db: IDBDatabase): Promise<void> {
+  const ls = window.localStorage
+  if (!ls || typeof ls.length !== 'number' || typeof ls.key !== 'function') return
+
+  const pending: [string, string][] = []
+  for (let i = 0; i < ls.length; i++) {
+    const full = ls.key(i)
+    if (!full?.startsWith(KV_PREFIX)) continue
+    const raw = ls.getItem(full)
+    if (raw != null) pending.push([full.slice(KV_PREFIX.length), raw])
+  }
+  if (!pending.length) return
+
+  for (const [key, raw] of pending) {
+    if ((await idbGet(db, key)) === null) await idbSet(db, key, raw)
+  }
+  for (const [key] of pending) ls.removeItem(KV_PREFIX + key)
+}
+
+async function webKv(): Promise<KvStore> {
+  const factory = window.indexedDB
+  if (!factory) return localStorageKv
+  try {
+    const db = await openIdb(factory)
+    await migrateFromLocalStorage(db)
+    return {
+      get: (key) => idbGet(db, key),
+      set: (key, value) => idbSet(db, key, value),
+      describe: async () =>
+        '浏览器 IndexedDB（容量随磁盘可用空间，清浏览器数据会丢失，请定期导出备份）',
+    }
+  } catch {
+    // 隐私模式等场景下 IndexedDB 不可用，退回 localStorage（旧数据原样还在）
+    return localStorageKv
+  }
+}
+
 /** 桌面端：应用数据目录下每个 key 一个 JSON 文件，写入前保留 .bak。 */
 async function tauriKv(): Promise<KvStore> {
   const fs = await import('@tauri-apps/plugin-fs')
@@ -203,7 +284,7 @@ export function getKv(): Promise<KvStore> {
       case 'ios':
         return capacitorKv()
       case 'web':
-        return localStorageKv
+        return webKv()
       default:
         return memoryKv
     }

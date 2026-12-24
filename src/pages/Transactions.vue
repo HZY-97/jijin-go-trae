@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Button } from '../components/ui'
 import { IconFilter, IconPlus } from '../components/icons'
 import TradeLedger from '../components/TradeLedger.vue'
@@ -13,18 +13,15 @@ const store = useStore()
 const filter = ref<Filter>('all')
 const ledgerRef = ref<InstanceType<typeof TradeLedger> | null>(null)
 
-/** 按日期倒序，并按当前筛选条件过滤 */
+/** 按当前筛选条件过滤；排序交给 TradeLedger（它自己也要排一次） */
 const filtered = computed(() => {
-  const list = [...store.trades].sort(
-    (a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id),
-  )
   switch (filter.value) {
     case 'buy':
-      return list.filter((t) => t.side === 'buy')
+      return store.trades.filter((t) => t.side === 'buy')
     case 'sell':
-      return list.filter((t) => t.side === 'sell')
+      return store.trades.filter((t) => t.side === 'sell')
     default:
-      return list
+      return store.trades
   }
 })
 
@@ -36,6 +33,9 @@ const filterOptions: [Filter, string][] = [
   ['buy', '买入'],
   ['sell', '卖出'],
 ]
+
+// 换筛选条件就回到第一页
+watch(filter, () => ledgerRef.value?.resetPage())
 </script>
 
 <template>

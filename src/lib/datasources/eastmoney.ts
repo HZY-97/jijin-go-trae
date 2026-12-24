@@ -9,9 +9,10 @@
 import type { FeeProfile, NavPoint } from '../../types'
 import * as base from './base'
 
-export const TTL_QUOTE = 600 // 基金最新净值 / 涨跌幅
-export const TTL_NAV_HISTORY = 6 * 3600 // 历史净值序列
-export const TTL_FEE = 7 * 24 * 3600 // 费率档案（合约条款，存得最久）
+// TTL 单位是毫秒（base.cached 用 Date.now() 差值比较）
+export const TTL_QUOTE = 10 * 60 * 1000 // 基金最新净值 / 涨跌幅：10 分钟
+export const TTL_NAV_HISTORY = 6 * 3600 * 1000 // 历史净值序列：6 小时
+export const TTL_FEE = 7 * 24 * 3600 * 1000 // 费率档案（合约条款，存得最久）：7 天
 
 const MOBILE_API = 'https://fundmobapi.eastmoney.com/FundMNewApi'
 const MOBILE_PARAMS = 'deviceid=1&plat=Iphone&product=EFund&version=6.2.8'
@@ -23,7 +24,7 @@ const LSJZ_HEADERS = { Referer: 'https://fundf10.eastmoney.com/' }
 const PINGZHONG_HEADERS = { Referer: 'https://fund.eastmoney.com/' }
 const FEE_PAGE_HEADERS = { Referer: 'https://fund.eastmoney.com/' }
 
-/** 历史净值最多缓存的点数：够「全部」区间看趋势，又不至于撑爆 localStorage 配额 */
+/** 历史净值最多缓存的点数：够「全部」区间看趋势，又不至于把存储撑太大 */
 const MAX_NAV_POINTS = 1500
 
 /** 天天基金的基金类型前缀 → 前端使用的粗分类 */

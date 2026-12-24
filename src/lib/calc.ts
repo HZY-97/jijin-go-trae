@@ -122,6 +122,8 @@ export interface Lot {
   tradeId: string
   /** 买入日期 */
   date: string
+  /** 买入净值 */
+  nav: number
   /** 原始买入份额 */
   originalShares: number
   /** 剩余份额 */
@@ -149,8 +151,10 @@ export interface LotSlice extends RedeemSlice {
  * 返回所有批次（含已清空的）与每笔卖出命中的批次段。
  */
 export function deriveLots(trades: Trade[]): { lots: Lot[]; slices: LotSlice[] } {
-  const sorted = [...trades].sort(
-    (a, b) => parseDate(a.date).getTime() - parseDate(b.date).getTime(),
+  // YYYY-MM-DD 按字符串比较就是按日期比较；sort 稳定，同日多笔保持录入顺序。
+  // （不用 parseDate：比较次数是 n·log n，每次解析两个日期，大账本里很贵）
+  const sorted = [...trades].sort((a, b) =>
+    a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
   )
 
   const lots: Lot[] = []
@@ -166,6 +170,7 @@ export function deriveLots(trades: Trade[]): { lots: Lot[]; slices: LotSlice[] }
       lots.push({
         tradeId: t.id,
         date: t.date,
+        nav: t.nav,
         originalShares: t.shares,
         shares: t.shares,
         cost: t.amount + t.fee,
@@ -322,10 +327,16 @@ export function redeemBreakdown(
 /**
  * 由交易流水 + 费率档案 + 最新净值推导持仓。
  *
- * 成本口径为纯 FIFO（批次成本扣减），不是移动加权平均：
- *   成本价 = (Σ 剩余批次 [购入成本 + 已计提持有费]) / 当前份额
- * 浮动盈亏 = 市值 − Σ 剩余批次成本
- * 已实现盈亏 = Σ 卖出 (净额 − 命中批次购入成本) − 已卖出份额的持有费
+ * 成本口径为移动加权平均（摊薄成本），与券商 App 的「持仓成本价」一致：
+ *   买入：份额累加，成本累加（购入成本 = 买入金额 + 买入费）
+ *   卖出：按卖出当时的整体均价扣减成本，成本价本身不变
+ *   持仓成本价 = 剩余成本 / 当前份额         （含买入费，不含持有费）
+ *   原始成本价 = 剩余原始成本 / 当前份额     （不含买入费）
+ * 持仓盈亏 = 市值 − 剩余成本 − 仍持有份额已计提的持有费
+ * 已实现盈亏 = Σ 卖出 (净额 − 卖出时均价 × 份额) − 已卖出份额的持有费
+ * 总盈亏 = 持仓盈亏 + 已实现盈亏（已含持有期间计提的持有费）
+ *
+ * 赎回费档位、持有天数、持有费计提仍按先进先出批次（监管口径）。
  */
 export function deriveHolding(
   fund: Fund,
@@ -340,23 +351,46 @@ export function deriveHolding(
   dayChangePct: number | null = null,
 ): Holding {
   const mine = trades.filter((t) => t.fundCode === fund.code)
-  const { lots, slices } = deriveLots(mine)
+  const { lots } = deriveLots(mine)
 
   let subscribeFeePaid = 0
   let redeemFeePaid = 0
-  const sellTotals = new Map<string, { amount: number; net: number }>()
   for (const t of mine) {
-    if (t.side === 'buy') {
-      subscribeFeePaid += t.fee
-    } else {
-      redeemFeePaid += t.fee
-      sellTotals.set(t.id, { amount: t.amount, net: t.amount - t.fee })
-    }
+    if (t.side === 'buy') subscribeFeePaid += t.fee
+    else redeemFeePaid += t.fee
   }
 
+  // 移动加权平均成本池：卖出按卖出当时的整体均价扣减，成本价本身不变
+  const sorted = [...mine].sort((a, b) =>
+    a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
+  )
   let shares = 0
-  let costAmount = 0 // 开放批次：购入成本 + 已计提持有费
-  let rawCostAmount = 0 // 开放批次：购入成本（不含买入费）
+  let costAmount = 0 // 剩余成本（含买入费）
+  let rawCostAmount = 0 // 剩余成本（不含买入费）
+  let realizedGross = 0
+  for (const t of sorted) {
+    // 待确认的流水不参与成本推导 —— 净值未公布，份额与金额都算不准
+    if (t.pending) continue
+
+    if (t.side === 'buy') {
+      shares += t.shares
+      costAmount += t.amount + t.fee
+      rawCostAmount += t.amount
+      continue
+    }
+
+    const take = Math.min(t.shares, shares)
+    if (take <= EPS) continue
+    const unitCost = costAmount / shares
+    const unitRaw = rawCostAmount / shares
+    // 超额卖出只按能成交的那部分份额计
+    const settledNet = t.shares > EPS ? (t.amount - t.fee) * (take / t.shares) : 0
+    realizedGross += settledNet - unitCost * take
+    costAmount -= unitCost * take
+    rawCostAmount -= unitRaw * take
+    shares -= take
+  }
+
   let holdFeeAccrued = 0 // 全部批次持有费合计
   let remainingHoldFee = 0 // 仍持有份额对应的持有费
   const lotViews: LotView[] = []
@@ -368,22 +402,16 @@ export function deriveHolding(
 
     // 仍持有的份额只对未卖出的那部分计提
     const remainingDays = Math.max(0, totalDays - lot.soldShareDays)
-    const remFee = holdFeeOf(remainingDays, nav, fee.dailyHoldRate)
-    remainingHoldFee += remFee
-
-    shares += lot.shares
-    costAmount += lot.cost + remFee
-    rawCostAmount += lot.cost - lot.fee
+    remainingHoldFee += holdFeeOf(remainingDays, nav, fee.dailyHoldRate)
 
     const days = Math.max(0, daysBetween(lot.date, asOf))
     const next = nextTier(fee.redeemTiers, days)
     lotViews.push({
       tradeId: lot.tradeId,
       date: lot.date,
+      nav: lot.nav,
       originalShares: lot.originalShares,
       shares: round2(lot.shares),
-      cost: round2(lot.cost + remFee),
-      costPrice: lot.shares > 0 ? round4((lot.cost + remFee) / lot.shares) : 0,
       holdingDays: days,
       redeemRate: matchRedeemTier(fee.redeemTiers, days)?.rate ?? 0,
       nextRedeemTier: next?.tier ?? null,
@@ -391,23 +419,20 @@ export function deriveHolding(
     })
   }
 
-  // 已实现盈亏：卖出的净额减去命中的批次成本，再扣掉已卖出份额的持有费
-  let realizedGross = 0
-  for (const s of slices) {
-    const totals = sellTotals.get(s.tradeId)
-    if (!totals) continue
-    const ratio = totals.amount > 0 ? s.amount / totals.amount : 0
-    realizedGross += totals.net * ratio - s.cost
-  }
+  // 已卖出份额的持有费落到已实现盈亏里
   const realizedHoldFee = Math.max(0, holdFeeAccrued - remainingHoldFee)
 
   const marketValue = round2(shares * nav)
   const rawCostPrice = shares > 0 ? round4(rawCostAmount / shares) : 0
   const costPrice = shares > 0 ? round4(costAmount / shares) : 0
+  // 成本总额 = 剩余成本 + 仍持有份额已计提的持有费（盈亏按它算）
+  const costTotal = costAmount + remainingHoldFee
 
-  const profit = round2(marketValue - costAmount)
-  const profitRate = costAmount > 0 ? round2((profit / costAmount) * 100) : 0
+  const profit = round2(marketValue - costTotal)
+  const profitRate = costTotal > 0 ? round2((profit / costTotal) * 100) : 0
   const realizedProfit = round2(realizedGross - realizedHoldFee)
+  // 总盈亏 = 持仓盈亏 + 已实现盈亏，已含持有期间计提的持有费
+  const totalProfit = round2(profit + realizedProfit)
 
   const hiddenCost = round2(subscribeFeePaid + redeemFeePaid + holdFeeAccrued)
   const totalIn = mine
@@ -435,6 +460,7 @@ export function deriveHolding(
     profit,
     profitRate,
     realizedProfit,
+    totalProfit,
     lots: lotViews,
     subscribeFeePaid: round2(subscribeFeePaid),
     redeemFeePaid: round2(redeemFeePaid),
@@ -455,45 +481,49 @@ export function deriveHolding(
 /**
  * 每次操作之后的持仓成本 —— 成本变化曲线的点序列。
  *
- * 不另起一套成本口径：把「截至这一笔的流水」交给 deriveHolding，
- * 净值与 asOf 都取这一笔的日期，得到的就是当时那一刻的持仓。
+ * 成本按移动加权平均（与 deriveHolding 同一口径）：买入累加份额与成本，
+ * 卖出按当时均价扣减、成本价不变。成本价不含持有费，所以一趟扫过去就够了 ——
+ * 不必每一点都把「截至这一笔的流水」重新推导一遍持仓（那样是 O(n²)）。
  *
  * 待确认的流水不参与（净值未公布，份额算不准）；
  * 清仓后成本价没有意义，返回 null，图上留空断线而不是画到 0。
  */
-export function buildCostHistory(
-  fund: Fund,
-  fee: FeeProfile,
-  trades: Trade[],
-): CostPoint[] {
+export function buildCostHistory(fund: Fund, trades: Trade[]): CostPoint[] {
   // 稳定排序：同日多笔保持录入顺序，与 deriveLots 的 FIFO 顺序一致
   const sorted = trades
     .filter((t) => t.fundCode === fund.code && !t.pending)
-    .sort((a, b) => parseDate(a.date).getTime() - parseDate(b.date).getTime())
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 
   const points: CostPoint[] = []
-  for (let i = 0; i < sorted.length; i++) {
-    const t = sorted[i]
-    const h = deriveHolding(
-      fund,
-      fee,
-      sorted.slice(0, i + 1),
-      t.nav,
-      t.date,
-      null,
-      null,
-      null,
-      t.date,
-    )
+  let shares = 0
+  let costAmount = 0 // 剩余成本（含买入费）
+  let rawCostAmount = 0 // 剩余成本（不含买入费）
+  for (const t of sorted) {
+    if (t.side === 'buy') {
+      shares += t.shares
+      costAmount += t.amount + t.fee
+      rawCostAmount += t.amount
+    } else {
+      const take = Math.min(t.shares, shares)
+      if (take > EPS) {
+        const unitCost = costAmount / shares
+        const unitRaw = rawCostAmount / shares
+        costAmount -= unitCost * take
+        rawCostAmount -= unitRaw * take
+        shares -= take
+      }
+    }
+
+    const sharesAfter = round2(shares)
     points.push({
       tradeId: t.id,
       date: t.date,
       side: t.side,
       nav: t.nav,
       shares: t.shares,
-      sharesAfter: h.shares,
-      costPrice: h.shares > 0 ? h.costPrice : null,
-      rawCostPrice: h.shares > 0 ? h.rawCostPrice : null,
+      sharesAfter,
+      costPrice: sharesAfter > 0 ? round4(costAmount / shares) : null,
+      rawCostPrice: sharesAfter > 0 ? round4(rawCostAmount / shares) : null,
     })
   }
   return points

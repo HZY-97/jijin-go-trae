@@ -5,7 +5,8 @@
 import type { MarketSnapshot } from '../../types'
 import * as base from './base'
 
-export const TTL_INDEX = 60 // 大盘指数
+// TTL 单位是毫秒（base.cached 用 Date.now() 差值比较）
+export const TTL_INDEX = 60 * 1000 // 大盘指数：60 秒
 
 const INDEX_URL = 'https://hq.sinajs.cn/list={codes}'
 const INDEX_HEADERS = { Referer: 'https://finance.sina.com.cn/' }

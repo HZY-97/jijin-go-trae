@@ -75,15 +75,19 @@ describe('cached', () => {
     expect(fetcher).not.toHaveBeenCalled()
   })
 
-  it('缓存过期时重新抓取并写回', async () => {
-    seed('k', { v: 1 }, 10_000)
+  it('缓存过期时先返回旧值，同时后台重抓并写回', async () => {
+    seed('k-expired', { v: 1 }, 10_000)
     const fetcher = vi.fn().mockResolvedValue({ v: 2 })
-    const r = await base.cached(new base.DiskCache('k', 600), fetcher)
-    expect(fetcher).toHaveBeenCalledTimes(1)
-    expect(r.data).toEqual({ v: 2 })
+    const r = await base.cached(new base.DiskCache('k-expired', 600), fetcher)
+    // 调用方不等网络：立刻拿到旧值，也不算降级
+    expect(r.data).toEqual({ v: 1 })
     expect(r.stale).toBe(false)
-    // 已写回新值
-    expect((await new base.DiskCache('k', 600).read())?.data).toEqual({ v: 2 })
+    expect(r.error).toBeNull()
+    // 后台重抓完成后新值落盘
+    await vi.waitFor(async () => {
+      expect((await new base.DiskCache('k-expired', 600).read())?.data).toEqual({ v: 2 })
+    })
+    expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
   it('没有缓存时抓取并写回', async () => {
@@ -94,10 +98,25 @@ describe('cached', () => {
     expect(store.has('cache:k')).toBe(true)
   })
 
-  it('抓取失败但有旧缓存 → 返回旧值并标记 stale', async () => {
-    seed('k', { v: 1 }, 10_000)
+  it('后台重抓失败不影响已返回的旧值，下一次读取才标记 stale', async () => {
+    seed('k-fail', { v: 1 }, 10_000)
     const fetcher = vi.fn().mockRejectedValue(new Error('网络炸了'))
-    const r = await base.cached(new base.DiskCache('k', 600), fetcher)
+    const first = await base.cached(new base.DiskCache('k-fail', 600), fetcher)
+    expect(first.data).toEqual({ v: 1 })
+    expect(first.stale).toBe(false)
+    expect(first.error).toBeNull()
+
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1))
+    const second = await base.cached(new base.DiskCache('k-fail', 600), fetcher)
+    expect(second.data).toEqual({ v: 1 })
+    expect(second.stale).toBe(true)
+    expect(second.error).toBe('网络炸了')
+  })
+
+  it('强制刷新抓取失败时回退旧值并标记 stale', async () => {
+    seed('k-force-fail', { v: 1 }, 0)
+    const fetcher = vi.fn().mockRejectedValue(new Error('网络炸了'))
+    const r = await base.cached(new base.DiskCache('k-force-fail', 600), fetcher, true)
     expect(r.data).toEqual({ v: 1 })
     expect(r.stale).toBe(true)
     expect(r.error).toBe('网络炸了')
@@ -177,7 +196,6 @@ describe('cached 在途去重', () => {
   })
 
   it('force 不搭普通在途请求的车（那趟可能直接命中缓存交差）', async () => {
-    seed('k', { v: 1 }, 0) // 新鲜缓存：普通调用会直接命中
     const gate = deferred<{ v: number }>()
     const normal = vi.fn(() => gate.promise)
     const forced = vi.fn().mockResolvedValue({ v: 2 })
@@ -186,9 +204,25 @@ describe('cached 在途去重', () => {
     const p2 = base.cached(new base.DiskCache('k', 600), forced, true)
     gate.resolve({ v: 1 })
 
-    await p1
+    expect((await p1).data).toEqual({ v: 1 })
     expect(await p2).toEqual({ data: { v: 2 }, stale: false, error: null })
     expect(forced).toHaveBeenCalledTimes(1)
+  })
+
+  it('后台重抓同一个 key 只跑一次', async () => {
+    seed('k-reval', { v: 1 }, 10_000)
+    const gate = deferred<{ v: number }>()
+    const fetcher = vi.fn(() => gate.promise)
+
+    // 连续两次过期读取：都立刻拿旧值，重抓只有一趟
+    await base.cached(new base.DiskCache('k-reval', 600), fetcher)
+    await base.cached(new base.DiskCache('k-reval', 600), fetcher)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    gate.resolve({ v: 2 })
+    await vi.waitFor(async () => {
+      expect((await new base.DiskCache('k-reval', 600).read())?.data).toEqual({ v: 2 })
+    })
   })
 
   it('普通调用可以搭 force 在途请求的车（拿到的只会更新）', async () => {

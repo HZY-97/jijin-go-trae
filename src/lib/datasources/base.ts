@@ -1,9 +1,11 @@
 /**
- * 外部数据访问基础设施：HTTP + 带 TTL 的持久化缓存（stale-while-error）。
+ * 外部数据访问基础设施：HTTP + 带 TTL 的持久化缓存（stale-while-revalidate）。
  *
  * 缓存语义：
- * - 命中且未过期 → 直接返回；
- * - 命中但过期 → 尝试刷新；刷新失败 → 返回旧缓存并标记 stale，不抛错；
+ * - 命中且未过期 → 直接返回，不发请求；
+ * - 命中但过期 → 立刻返回旧值，同时后台重抓（调用方不等网络）；
+ *   重抓失败只记下来，下一次读取才标记 stale，不抛错；
+ * - 强制刷新（force）→ 阻塞抓取；失败则回退旧值并标记 stale；
  * - 未命中且请求失败 → data 为 null，由调用方兜底。
  */
 
@@ -90,27 +92,55 @@ export interface Cached<T> {
  * 组合刷新、详情页查净值、记一笔时查净值会同时要同一只基金的数据，不去重就是重复打上游。
  */
 const inflight = new Map<string, Promise<Cached<unknown>>>()
+/** 后台重抓中的请求：同一个 key 只重抓一次 */
+const revalidating = new Map<string, Promise<void>>()
+/** 上一次后台重抓失败的原因：旧值已经发出去了，但降级要能报给调用方 */
+const lastError = new Map<string, string>()
 
 const inflightKey = (key: string, force: boolean) => `${force ? 'force' : 'normal'}:${key}`
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
-async function load<T>(
+/** 后台重抓：只写缓存，不阻塞调用方；失败记下来，等下一轮读取时报降级 */
+function revalidate(cache: DiskCache, fetcher: () => Promise<unknown>): void {
+  // 已经有一趟强制刷新在抓同一份数据，就不必再发一次
+  if (revalidating.has(cache.key) || inflight.has(inflightKey(cache.key, true))) return
+  const run = (async () => {
+    try {
+      await cache.write(await fetcher())
+      lastError.delete(cache.key)
+    } catch (err) {
+      lastError.set(cache.key, message(err))
+    }
+  })()
+  revalidating.set(cache.key, run)
+  void run.finally(() => {
+    if (revalidating.get(cache.key) === run) revalidating.delete(cache.key)
+  })
+}
+
+async function resolve<T>(
   cache: DiskCache,
   fetcher: () => Promise<T>,
   force: boolean,
 ): Promise<Cached<T>> {
   const hit = await cache.read()
   const fresh = hit !== null && Date.now() - hit.fetchedAt < cache.ttl
-  if (fresh && !force) return { data: hit.data as T, stale: false, error: null }
+
+  // 有缓存就先给（过期的后台重抓），调用方不必等网络 —— 打开页面就能出图
+  if (hit !== null && !force) {
+    if (!fresh) revalidate(cache, fetcher)
+    const error = fresh ? null : (lastError.get(cache.key) ?? null)
+    return { data: hit.data as T, stale: error !== null, error }
+  }
 
   try {
     const data = await fetcher()
     await cache.write(data)
+    lastError.delete(cache.key)
     return { data, stale: false, error: null }
   } catch (err) {
-    if (hit !== null) {
-      return { data: hit.data as T, stale: true, error: err instanceof Error ? err.message : String(err) }
-    }
-    return { data: null, stale: false, error: err instanceof Error ? err.message : String(err) }
+    if (hit !== null) return { data: hit.data as T, stale: true, error: message(err) }
+    return { data: null, stale: false, error: message(err) }
   }
 }
 
@@ -126,7 +156,7 @@ export function cached<T>(
     inflight.get(key) ?? (force ? undefined : inflight.get(inflightKey(cache.key, true)))
   if (running) return running as Promise<Cached<T>>
 
-  const run = load(cache, fetcher, force)
+  const run = resolve(cache, fetcher, force)
   inflight.set(key, run)
   const clear = () => {
     if (inflight.get(key) === run) inflight.delete(key)

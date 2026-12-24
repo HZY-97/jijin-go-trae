@@ -411,7 +411,7 @@ describe('基金与费率', () => {
     expect(m.indices[0].code).toBe('sh000300')
   })
 
-  it('getAutoFee 在费率抓取失败但有旧缓存时标记 stale', async () => {
+  it('getAutoFee 费率缓存过期时先给旧值，后台重抓失败后下一次才标记 stale', async () => {
     // 预置一条已过期的费率缓存（费率 TTL 是 7 天，所以要老化 8 天）
     store.set(
       'cache:fee:161725',
@@ -430,10 +430,22 @@ describe('基金与费率', () => {
       if (url.includes('FundMNBasicInformation')) return enc(JSON.stringify(BASIC))
       throw new Error('挂了')
     })
-    const r = await api.getAutoFee('161725')
-    expect(r.stale).toBe(true)
-    expect(r.warning).toBeTruthy()
-    expect(r.fee.subscribeRate).toBe(0.1)
+
+    // 旧值立刻可用，不等网络，也不算降级
+    const first = await api.getAutoFee('161725')
+    expect(first.fee.subscribeRate).toBe(0.1)
+    expect(first.stale).toBeUndefined()
+
+    // 后台重抓失败后，下一次读取才报降级（旧值照旧可用）
+    await vi.waitFor(
+      async () => {
+        const again = await api.getAutoFee('161725')
+        expect(again.stale).toBe(true)
+        expect(again.warning).toBeTruthy()
+        expect(again.fee.subscribeRate).toBe(0.1)
+      },
+      { timeout: 20_000, interval: 300 },
+    )
   }, 30_000)
 
   it('getAutoFee 抓取费率档案供表单预览', async () => {

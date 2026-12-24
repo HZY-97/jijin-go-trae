@@ -119,29 +119,54 @@ async function mapPool<T, R>(
   return results
 }
 
-async function fetchQuotes(codes: string[], force: boolean): Promise<Quotes> {
-  const quotes: Quotes = new Map()
-  const results = await mapPool(codes, MAX_CONCURRENT_QUOTES, (c) => eastmoney.fetchBasic(c, force))
-  results.forEach((r, i) => {
-    if (r.data) quotes.set(codes[i], r.data)
-  })
-  return quotes
-}
-
-async function fetchNavHistories(
+/**
+ * 组合刷新要的三类数据互不依赖：最新净值、历史净值、大盘指数。
+ * 合成一批任务过同一个并发池 —— 阶段之间不再空等（原先三段串行），
+ * 上游并发也不会因为并行而翻倍。
+ */
+async function fetchMarketData(
   codes: string[],
-  shouldForce: (code: string) => boolean,
-): Promise<{ histories: Histories; errors: string[] }> {
+  force: boolean,
+  pendingCodes: Set<string>,
+): Promise<{
+  quotes: Quotes
+  histories: Histories
+  errors: string[]
+  market: sina.SnapshotResult
+}> {
+  const jobs: { kind: 'quote' | 'history' | 'index'; code: string }[] = [
+    ...codes.map((code) => ({ kind: 'quote' as const, code })),
+    ...codes.map((code) => ({ kind: 'history' as const, code })),
+    { kind: 'index' as const, code: '' },
+  ]
+
+  const results = await mapPool(jobs, MAX_CONCURRENT_QUOTES, async (job) => {
+    if (job.kind === 'quote') {
+      const r = await eastmoney.fetchBasic(job.code, force)
+      return { kind: 'quote' as const, code: job.code, data: r.data }
+    }
+    if (job.kind === 'history') {
+      const r = await eastmoney.fetchNavHistory(job.code, force || pendingCodes.has(job.code))
+      return { kind: 'history' as const, code: job.code, data: r.data, error: r.error }
+    }
+    return { kind: 'index' as const, market: await sina.fetchIndices(force) }
+  })
+
+  const quotes: Quotes = new Map()
   const histories: Histories = new Map()
   const errors: string[] = []
-  const results = await mapPool(codes, MAX_CONCURRENT_QUOTES, (c) =>
-    eastmoney.fetchNavHistory(c, shouldForce(c)),
-  )
-  results.forEach((r, i) => {
-    if (r.data) histories.set(codes[i], r.data)
-    else if (r.error) errors.push(`${codes[i]} 历史净值获取失败：${r.error}`)
-  })
-  return { histories, errors }
+  let market: sina.SnapshotResult | null = null
+  for (const r of results) {
+    if (r.kind === 'quote') {
+      if (r.data) quotes.set(r.code, r.data)
+    } else if (r.kind === 'history') {
+      if (r.data) histories.set(r.code, r.data)
+      else if (r.error) errors.push(`${r.code} 历史净值获取失败：${r.error}`)
+    } else {
+      market = r.market
+    }
+  }
+  return { quotes, histories, errors, market: market! }
 }
 
 /** 日期 → 日序号；与 calc.daysBetween 同口径（本地零点，跨夏令时取整） */
@@ -321,19 +346,17 @@ export async function getPortfolio(options?: { refresh?: boolean }): Promise<Por
   ])
 
   const codes = records.map((r) => r.fund.code)
+  // 有待确认流水时必须绕开 6 小时净值缓存 —— 否则次日早上缓存没过期，
+  // 净值已经公布也拿不到，待确认会一直不结算。
   const pendingCodes = new Set(trades.filter((t) => t.pending).map((t) => t.fundCode))
 
-  const quotes = await fetchQuotes(codes, force)
+  const { quotes, histories, errors, market } = await fetchMarketData(codes, force, pendingCodes)
   for (const code of codes) {
     if (!quotes.has(code)) {
       degraded = true
       warnings.push(`${code} 最新净值获取失败，持仓按最后已知数据估算`)
     }
   }
-
-  // 有待确认流水时必须绕开 6 小时净值缓存 —— 否则次日早上缓存没过期，
-  // 净值已经公布也拿不到，待确认会一直不结算。
-  const { histories, errors } = await fetchNavHistories(codes, (c) => force || pendingCodes.has(c))
   warnings.push(...errors)
   if (errors.length) degraded = true
 
@@ -381,7 +404,6 @@ export async function getPortfolio(options?: { refresh?: boolean }): Promise<Por
     return []
   })
 
-  const market = await sina.fetchIndices(force)
   if (market.stale) warnings.push(`大盘指数使用缓存数据：${market.error}`)
   else if (market.error) {
     degraded = true
